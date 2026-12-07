@@ -111,7 +111,14 @@ def _year_headers(ws, row, latest_fy, label_suffix_hist="A", label_suffix_proj="
 
 def _build_assumptions(wb, m: ModelInputs):
     ws = wb.create_sheet("Assumptions")
-    for c, w in zip("ABCDEFGH", [2, 38, 12, 12, 12, 12, 12, 12]):
+    # Columns C-I are the 7 data columns (2 historical + 5 projected, same
+    # as every other sheet) -- any per-row note MUST go in column J (10) or
+    # later, never in C-I: column I is the live Y5 assumption cell, and
+    # writing a text note into it (an earlier bug here) silently replaced a
+    # number with a string, breaking every downstream formula that reads
+    # that Y5 assumption (confirmed via a real GitHub Actions run producing
+    # #VALUE!-propagating cells).
+    for c, w in zip("ABCDEFGHIJ", [2, 38, 12, 12, 12, 12, 12, 12, 12, 55]):
         ws.column_dimensions[c].width = w
 
     S.style_title(ws, f"{m.company_name} -- Model Assumptions & Drivers", 1, 8)
@@ -175,15 +182,19 @@ def _build_assumptions(wb, m: ModelInputs):
         (14, "Inventory Days", default_invdays, "0.0", inv_note),
         (15, "Interest rate on debt %", default_int_rate, S.PERCENT_FMT, int_note),
     ]
+    # Growth fades toward a steadier long-run rate whenever it is seeded from
+    # real extracted history -- including the total-income-proxy case, which
+    # is still a real historical growth figure, just an approximated one.
+    # It does NOT fade in the true no-history placeholder case (flat 10%).
+    growth_should_fade = bool(rev_cur and rev_prior)
+    fade_explainer = ("faded from the latest actual YoY growth toward a steadier long-run rate by "
+                       "Y5 -- holding one year's growth flat for 5 years would compound unrealistically")
+
     for row, label, val, fmt, note in rows:
         S.write_label(ws, row, 2, label)
         for yi, pc in enumerate(PROJ_COLS):
             cell = ws[f"{pc}{row}"]
-            if row == 6 and note is None:
-                # Flat-extrapolating a single year's growth for 5 years runs
-                # hot fast (compounding) -- fade it toward 1.5x the terminal
-                # growth rate by Y5 rather than holding it flat, a more
-                # defensible default than repeating one historical data point.
+            if row == 6 and growth_should_fade:
                 terminal_proxy = 0.04
                 faded = val + (terminal_proxy * 1.5 - val) * (yi / (N_PROJ - 1))
                 cell.value = round(faded, 4)
@@ -191,10 +202,11 @@ def _build_assumptions(wb, m: ModelInputs):
                 cell.value = round(val, 4)
             cell.font = S.input_font()
             cell.number_format = fmt
-        if note:
-            ws.cell(row=row, column=9, value=note).font = S.placeholder_note_font()
-    if growth_note is None:
-        ws.cell(row=6, column=9, value="default fades from the latest actual YoY growth toward a steadier long-run rate by Y5 -- holding one year's growth flat for 5 years would compound unrealistically; edit any year's cell directly to override").font = S.placeholder_note_font()
+        row_note = note
+        if row == 6 and growth_should_fade:
+            row_note = f"{note} | {fade_explainer}" if note else fade_explainer
+        if row_note:
+            ws.cell(row=row, column=10, value=row_note).font = S.placeholder_note_font()
 
     S.style_section(ws, "WACC & VALUATION INPUTS", 17, 2, 6, fill=S.SECTION_FILL)
     S.write_label(ws, 18, 2, "Risk-free rate %")
@@ -384,7 +396,7 @@ def _build_balance_sheet(wb, m: ModelInputs):
 
 def _build_cash_flow(wb, m: ModelInputs):
     ws = wb.create_sheet("Cash Flow")
-    for c, w in zip("AB" + "".join(ALL_COLS), [2, 32] + [14] * len(ALL_COLS)):
+    for c, w in zip("AB" + "".join(ALL_COLS) + "J", [2, 32] + [14] * len(ALL_COLS) + [55]):
         ws.column_dimensions[c].width = w
     r = CF_ROWS
     S.style_title(ws, f"{m.company_name} -- Cash Flow Statement (Rs crore)", 1, 9)
@@ -422,10 +434,12 @@ def _build_cash_flow(wb, m: ModelInputs):
     S.write_formula(ws, r["delta_payables"], cidx, f"=('Balance Sheet'!{col}{BS_ROWS['trade_payables']}-'Balance Sheet'!C{BS_ROWS['trade_payables']})", S.ACCOUNTING_FMT, cross_sheet=True)
     S.write_formula(ws, r["delta_inventory"], cidx, f"=-('Balance Sheet'!{col}{BS_ROWS['inventories']}-'Balance Sheet'!C{BS_ROWS['inventories']})", S.ACCOUNTING_FMT, cross_sheet=True)
     S.write_formula(ws, r["cfo"], cidx, f"={col}{r['pat']}+{col}{r['da']}+{col}{r['delta_recv']}+{col}{r['delta_payables']}+{col}{r['delta_inventory']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_input(ws, r["capex"], cidx, 0, S.ACCOUNTING_FMT, note="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)")
+    S.write_input(ws, r["capex"], cidx, 0, S.ACCOUNTING_FMT)
+    ws.cell(row=r["capex"], column=10, value="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)").font = S.placeholder_note_font()
     S.write_formula(ws, r["cfi"], cidx, f"=-{col}{r['capex']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_input(ws, r["dividends_paid"], cidx, 0, S.ACCOUNTING_FMT, note="placeholder -- actual historical dividend outflow not extracted")
-    S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT, note="assumed flat for the historical baseline year")
+    S.write_input(ws, r["dividends_paid"], cidx, 0, S.ACCOUNTING_FMT)
+    ws.cell(row=r["dividends_paid"], column=10, value="placeholder -- actual historical dividend outflow not extracted").font = S.placeholder_note_font()
+    S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
     S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
     S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
     S.write_formula(ws, r["opening_cash"], cidx, f"='Balance Sheet'!C{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
@@ -443,8 +457,11 @@ def _build_cash_flow(wb, m: ModelInputs):
         S.write_formula(ws, r["capex"], cidx, f"='Income Statement'!{col}{IS_ROWS['revenue']}*Assumptions!{col}10", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["cfi"], cidx, f"=-{col}{r['capex']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["dividends_paid"], cidx, f"='Income Statement'!{col}{IS_ROWS['dividends']}", S.ACCOUNTING_FMT, cross_sheet=True)
-        note = "debt held flat across all projected years (simplification -- no issuance/repayment schedule)" if i == 0 else None
-        S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT, note=note)
+        S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
+        if i == 0:
+            ws.cell(row=r["debt_raised"], column=10,
+                    value="assumed flat for the historical baseline year and held flat across all projected years "
+                    "(simplification -- no issuance/repayment schedule)").font = S.placeholder_note_font()
         S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
         if i == 0:
