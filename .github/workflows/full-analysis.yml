@@ -6,6 +6,13 @@ name: Full Equity Research Analysis
 # workflow (research.yml), which keeps working unchanged for anyone who
 # just wants a quick cited Q&A answer.
 #
+# Phase 3 (mode: model) builds the linked 3-statement model + DCF + comps +
+# sensitivity + dashboard workbook (src/financial_model.py). It needs no LLM
+# at all -- table extraction is the same local Table Transformer the other
+# modes use, and the model/DCF/comps/dashboard themselves are deterministic
+# openpyxl formula-writing, so this mode runs noticeably faster than the
+# others despite doing real financial modeling work.
+#
 # This workflow runs more models than the original one (Table Transformer +
 # FinBERT/ModernBERT, loaded and unloaded sequentially alongside the LLM to
 # stay within the runner's ~7GB RAM -- see src/analysis.py), and multi-year/
@@ -20,7 +27,7 @@ on:
         description: "Analysis mode"
         required: true
         type: choice
-        options: [single, multiyear, peer]
+        options: [single, multiyear, peer, model]
         default: single
       company:
         description: "Company name (e.g. 'TVS Motor Company'). Leave blank if using ticker."

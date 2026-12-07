@@ -8,3 +8,4 @@ data/
 ci_results/
 watch1.log
 *.log
+output/

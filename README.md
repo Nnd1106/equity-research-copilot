@@ -322,7 +322,70 @@ python -m src.cli_analyze --mode peer --company "TVS Motor Company" --num-peers 
 
 Or trigger the **Full Equity Research Analysis** GitHub Actions workflow
 (`.github/workflows/full-analysis.yml`) the same way as the original
-workflow, with a `mode` picker (single/multiyear/peer).
+workflow, with a `mode` picker (single/multiyear/peer/model).
+
+## Phase 3: financial model + DCF + comps + sensitivity + dashboard
+
+```bash
+python -m src.cli_analyze --mode model --company "TVS Motor Company" --num-peers 2
+```
+
+Builds one `.xlsx` workbook, `output/financial_model.xlsx`, with 8 tabs:
+**Assumptions**, **Income Statement**, **Balance Sheet**, **Cash Flow**,
+**DCF**, **Comps**, **Sensitivity**, **Dashboard**. Two historical years
+(from the report's own tables, same extraction as Phase 2) plus five
+projected years, with every projected cell a real formula — not a pasted
+number.
+
+**No AI model of any kind runs to build this.** Historical anchors come
+from `src/model_data.py` (regex extraction against the tables Table
+Transformer already pulls out) or, for EBITDA, a plain accounting identity
+(PBT + Interest + D&A). Everything projected is a live openpyxl formula
+referencing the Assumptions tab and/or other statement tabs — it's standard
+spreadsheet construction code, the same as Phase 1/2's table extraction
+(local, free, no API key, no Claude/Anthropic usage) plus plain arithmetic.
+The optional "let red flags inform defaults" idea from the brief is done
+the same way: if the company's own extracted EBITDA margin fell YoY, the
+default margin assumption is nudged down 2pp with a note — no LLM needed
+for that either.
+
+**What's modeled, and the honest simplifications:**
+- A self-balancing 3-statement design: PP&E rolls forward on Capex − D&A,
+  working-capital lines are driven off DSO/DPO/Inventory-Days assumptions,
+  retained earnings rolls forward on PAT − Dividends, and projected cash
+  flows from a real Cash Flow Statement back into the Balance Sheet. The
+  Balance Sheet carries only the lines that drive this cycle — an "Other
+  assets" plug absorbs Investments/Intangibles/etc. not individually
+  modeled, so it will **not** tie to the company's full reported Total
+  Assets by design (verified algebraically and numerically: the balance
+  check holds to 0 for every projected year as long as the historical
+  baseline year does, which it's built to).
+- Capex and the historical Cash Flow Statement are **not** reliably
+  extractable from the source PDF (the same Cash Flow limitation noted in
+  Phase 2) — Capex is a flat % of revenue assumption, and historical
+  dividends/debt movement are placeholder 0s, clearly flagged in the
+  workbook itself.
+- Debt is held flat across all projected years (no issuance/repayment
+  schedule) — a simplification, not a forecast.
+- DCF shows **both** Gordon Growth and Exit Multiple terminal value, side
+  by side, per the brief. Comps pulls P/E, ROE, ROCE for the subject and
+  its screener.in-discovered peers; **EV/EBITDA comps are not available**
+  from screener.in's free ratios panel (a confirmed, documented coverage
+  gap, not a bug) — the comps valuation range falls back to P/E only when
+  that's the case.
+- Sensitivity tabs are live formula grids (WACC × terminal growth, WACC ×
+  exit multiple), each cell a from-scratch DCF recompute, with a
+  conditional-formatting heatmap.
+- Color convention (blue=input, black=same-sheet formula, green=link to
+  another sheet, dark red=balance check) follows standard sell-side
+  practice. The dashboard's chart types and its "football field" valuation
+  chart technique (a stacked horizontal bar: invisible low-value series +
+  solid-navy range series) were copied from directly inspecting the user's
+  own [anup-engineering-model](https://github.com/Nnd1106/anup-engineering-model)
+  workbook, including its #1F4E79 navy. That model does **not** itself use
+  a green/red cross-sheet-link color split or a two-tone actual-vs-forecast
+  chart color — those two pieces are additions for this round's explicit
+  brief, not borrowed style, and are flagged as such in the workbook.
 
 ## Known limitations (summary)
 
@@ -343,6 +406,12 @@ workflow, with a `mode` picker (single/multiyear/peer).
   analysis 2-3x — expect proportionally longer runs.
 - A free Hugging Face CPU Space has no GPU and is often slower than even
   the GitHub Actions free runner in practice; see DEPLOY_SPACE.md.
+- The financial model's simplified Balance Sheet will not tie to the
+  company's full reported Total Assets (see Phase 3 section above) — by
+  design, not a bug. Capex, historical dividends and debt movement are
+  placeholders where the source Cash Flow Statement isn't reliably
+  extractable. EV/EBITDA comps are unavailable from the free data source
+  used. Verify every default assumption before trusting the DCF output.
 - This is a research-reading aid, not investment advice.
 
 ## Repo layout
@@ -362,9 +431,13 @@ src/
   multiyear.py      # multi-year (YoY) orchestration
   peers.py          # peer/sector comparison orchestration
   research_note.py  # one-page research note (Markdown + styled .xlsx)
-  cli_analyze.py    # CLI for the full Phase 2 feature set (single/multiyear/peer)
+  cli_analyze.py    # CLI for the full feature set (single/multiyear/peer/model)
+  model_data.py     # historical financials extraction for the financial model (Phase 3)
+  model_styles.py   # shared openpyxl color/formatting conventions (Phase 3)
+  financial_model.py # builds the linked 3-statement + DCF + comps + dashboard workbook (Phase 3)
+  build_model.py    # orchestration: fetch + extract + ratios + peers -> financial_model.py
 app.py              # Gradio UI for Hugging Face Spaces
 .github/workflows/research.yml       # Phase 1: quick cited Q&A, workflow_dispatch
-.github/workflows/full-analysis.yml  # Phase 2: full analysis, workflow_dispatch
+.github/workflows/full-analysis.yml  # Phase 2 + 3: full analysis + financial model, workflow_dispatch
 DEPLOY_SPACE.md     # how to push app.py to a free Hugging Face Space
 ```

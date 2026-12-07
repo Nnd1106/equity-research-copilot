@@ -13,6 +13,13 @@ Examples:
     python -m src.cli_analyze --mode multiyear --ticker TVSMOTOR --years 2
 
     python -m src.cli_analyze --mode peer --company "TVS Motor Company" --num-peers 2
+
+    python -m src.cli_analyze --mode model --company "TVS Motor Company" --num-peers 2
+
+`--mode model` builds the linked 3-statement + DCF + comps + sensitivity +
+dashboard workbook (src/financial_model.py via src/build_model.py). It needs
+no LLM at all -- table extraction uses the same local Table Transformer as
+the other modes, and the model itself is pure openpyxl formula-writing.
 """
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ import sys
 from pathlib import Path
 
 from .analysis import analyze_report
+from .build_model import build_model_for_company
 from .fetch import FetchError, fetch_annual_report
 from .multiyear import format_multiyear_markdown, run_multiyear_analysis
 from .peers import format_peer_comparison_markdown, run_peer_comparison
@@ -37,7 +45,8 @@ def slugify(name: str) -> str:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mode", choices=["single", "multiyear", "peer"], default="single")
+    parser.add_argument("--mode", choices=["single", "multiyear", "peer", "model"], default="single")
+    parser.add_argument("--latest-fy", type=int, help="Model mode: the latest actual fiscal year (e.g. 2026). Default: inferred from today's date (Apr-Mar FY).")
     parser.add_argument("--company", help="Company name, e.g. 'TVS Motor Company'")
     parser.add_argument("--ticker", help="NSE/BSE ticker, e.g. 'TVSMOTOR'")
     parser.add_argument("--local-file", help="Path to a local annual report PDF (single mode only)")
@@ -100,6 +109,15 @@ def main(argv=None) -> None:
             md = format_peer_comparison_markdown(result)
             (out_dir / "peer_comparison.md").write_text(md, encoding="utf-8")
             print("\n" + md)
+
+        elif args.mode == "model":
+            query = args.ticker or args.company
+            print(f"[build_model] building financial model for '{query}'...", file=sys.stderr)
+            model_path = build_model_for_company(
+                company=args.company, ticker=args.ticker, num_peers=args.num_peers,
+                latest_fy=args.latest_fy, out_dir=out_dir,
+            )
+            print(f"\nFinancial model written to: {model_path}")
 
     except FetchError as exc:
         print(f"[fetch] FAILED: {exc}", file=sys.stderr)

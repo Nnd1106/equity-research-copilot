@@ -237,6 +237,41 @@ def fetch_from_screener_url(out_path: Path, screener_url: str) -> Path:
     return download_pdf(report.pdf_url, out_path)
 
 
+def fetch_ratios(screener_slug_url: str) -> dict:
+    """Parse screener.in's 'top ratios' panel (Market Cap, Current Price,
+    Stock P/E, Book Value, Dividend Yield, ROCE, ROE, Face Value, etc.) for
+    one company -- used for comps-based valuation (no table extraction or
+    any model needed, this is a free, instant, keyless scrape).
+
+    Returns {name: float} (or {name: [v1, v2]} for a two-number ratio like
+    "High / Low"). This panel does NOT publish EV/EBITDA -- that key is
+    simply absent from the result; callers must handle missing keys rather
+    than assume every ratio is always present."""
+    standalone_url = re.sub(r"/consolidated/?$", "/", screener_slug_url.rstrip("/") + "/")
+    url = urljoin(SCREENER_BASE, standalone_url)
+    resp = _get(url)
+    if resp.status_code != 200:
+        raise FetchError(f"Could not load screener.in page {url} for ratios: HTTP {resp.status_code}")
+    html = resp.text
+    idx = html.find('id="top-ratios"')
+    if idx == -1:
+        raise FetchError(f"No 'top ratios' panel found on {url}")
+    window = html[idx : idx + 6000]
+    items = re.findall(r'<li class="flex flex-space-between"[^>]*>(.*?)</li>', window, re.S)
+    ratios: dict = {}
+    for item in items:
+        name_match = re.search(r'<span class="name">\s*(.*?)\s*</span>', item, re.S)
+        if not name_match:
+            continue
+        name = re.sub(r"\s+", " ", name_match.group(1)).strip()
+        numbers = re.findall(r'<span class="number">\s*([\d,.\-]+)\s*</span>', item)
+        values = [float(n.replace(",", "")) for n in numbers]
+        if not values:
+            continue
+        ratios[name] = values[0] if len(values) == 1 else values
+    return ratios
+
+
 def fetch_annual_reports_multi(
     out_dir: Path,
     years: int = 2,

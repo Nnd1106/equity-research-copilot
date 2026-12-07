@@ -1,0 +1,121 @@
+"""Shared openpyxl styling for the financial model workbook: the standard
+sell-side color-coding convention (blue = hardcoded input, black = formula,
+green = link to another sheet in the same workbook, red = external link),
+applied consistently across every tab.
+
+This convention was checked against the user's own existing model
+(github.com/Nnd1106/anup-engineering-model): that model consistently uses
+blue for hardcoded inputs and leaves formulas in the default (black) theme
+color, including cross-sheet formulas -- it does NOT actually use a
+separate green/red distinction for cross-sheet vs. external links. The
+green/red split here is implemented because this round's brief explicitly
+asked for it; it is a deliberate addition on top of the author's own
+observed convention, not a replication of it. Noted plainly so it can be
+overridden if the author would rather match their existing model exactly
+(blue inputs / black everything else).
+"""
+from __future__ import annotations
+
+from openpyxl.formatting.rule import ColorScaleRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+# Color-coding convention
+INPUT_COLOR = "0000FF"      # blue -- hardcoded input, edit freely
+FORMULA_COLOR = "000000"    # black -- computed, same-sheet formula
+LINK_COLOR = "008000"       # green -- formula referencing another sheet in this workbook
+EXTERNAL_COLOR = "FF0000"   # red -- external/cross-workbook link (not expected to be used here)
+CHECK_COLOR = "C00000"      # dark red -- balance-check / validation rows (matches Anup model's own convention)
+PLACEHOLDER_NOTE_COLOR = "9C5700"  # amber text for "generic placeholder, verify" notes
+
+# Fills
+TITLE_FILL = PatternFill(start_color="1F3864", end_color="1F3864", fill_type="solid")
+SECTION_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+STATEMENT_HEADER_FILL = PatternFill(start_color="F3DCE0", end_color="F3DCE0", fill_type="solid")  # Anup's pink header fill
+HISTORICAL_FILL = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+PROJECTED_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+PLACEHOLDER_FILL = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")  # pale amber
+
+ACCOUNTING_FMT = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
+PERCENT_FMT = '0.0%'
+MULTIPLE_FMT = '0.00"x"'
+PRICE_FMT = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
+
+THIN_BORDER = Border(bottom=Side(style="thin", color="BFBFBF"))
+
+
+def input_font(bold: bool = False) -> Font:
+    return Font(color=INPUT_COLOR, bold=bold)
+
+
+def formula_font(bold: bool = False) -> Font:
+    return Font(color=FORMULA_COLOR, bold=bold)
+
+
+def link_font(bold: bool = False) -> Font:
+    return Font(color=LINK_COLOR, bold=bold)
+
+
+def external_font(bold: bool = False) -> Font:
+    return Font(color=EXTERNAL_COLOR, bold=bold)
+
+
+def check_font(bold: bool = True) -> Font:
+    return Font(color=CHECK_COLOR, bold=bold)
+
+
+def placeholder_note_font(italic: bool = True) -> Font:
+    return Font(color=PLACEHOLDER_NOTE_COLOR, italic=italic, size=9)
+
+
+def style_title(ws, text: str, row: int, span: int):
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=span)
+    cell = ws.cell(row=row, column=1, value=text)
+    cell.font = Font(bold=True, size=14, color="FFFFFF")
+    cell.fill = TITLE_FILL
+    cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[row].height = 22
+
+
+def style_section(ws, text: str, row: int, col: int, span: int, fill=STATEMENT_HEADER_FILL):
+    ws.merge_cells(start_row=row, start_column=col, end_row=row, end_column=col + span - 1)
+    cell = ws.cell(row=row, column=col, value=text)
+    cell.font = Font(bold=True, size=11)
+    cell.fill = fill
+    ws.row_dimensions[row].height = 18
+
+
+def write_input(ws, row: int, col: int, value, number_format: str = None, bold: bool = False, note: str = None):
+    cell = ws.cell(row=row, column=col, value=value)
+    cell.font = input_font(bold=bold)
+    if number_format:
+        cell.number_format = number_format
+    if note:
+        ws.cell(row=row, column=col + 1, value=note).font = placeholder_note_font()
+    return cell
+
+
+def write_formula(ws, row: int, col: int, formula: str, number_format: str = None, bold: bool = False, cross_sheet: bool = False):
+    cell = ws.cell(row=row, column=col, value=formula)
+    cell.font = link_font(bold=bold) if cross_sheet else formula_font(bold=bold)
+    if number_format:
+        cell.number_format = number_format
+    return cell
+
+
+def write_label(ws, row: int, col: int, text: str, bold: bool = False, indent: int = 0):
+    cell = ws.cell(row=row, column=col, value=text)
+    cell.font = Font(bold=bold)
+    if indent:
+        cell.alignment = Alignment(indent=indent)
+    return cell
+
+
+def sensitivity_heatmap_rule() -> ColorScaleRule:
+    """Green-yellow-red 3-color scale, used on the WACC/terminal-growth (or
+    WACC/exit-multiple) sensitivity grid so higher implied values read as
+    greener at a glance."""
+    return ColorScaleRule(
+        start_type="min", start_color="F8696B",
+        mid_type="percentile", mid_value=50, mid_color="FFEB84",
+        end_type="max", end_color="63BE7B",
+    )

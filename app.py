@@ -1,9 +1,10 @@
 """Gradio app for the Equity Research Copilot -- deploy this as a Hugging
 Face Space (CPU, free tier). See DEPLOY_SPACE.md for the exact push steps.
 
-Supports the same three modes as `src/cli_analyze.py` (single report,
-multi-year, peer comparison), reusing all the same Phase 1/2 modules --
-nothing here is reimplemented, this is just a UI on top of them.
+Supports the same modes as `src/cli_analyze.py` (single report, multi-year,
+peer comparison, and the financial model + DCF builder), reusing all the
+same Phase 1/2/3 modules -- nothing here is reimplemented, this is just a
+UI on top of them.
 
 Honest expectation-setting: the full analysis (table extraction + red-flag
 scan + sentiment ensemble + LLM risk/Q&A) is CPU-heavy. On a free CPU Space
@@ -19,6 +20,7 @@ from pathlib import Path
 import gradio as gr
 
 from src.analysis import analyze_report
+from src.build_model import build_model_for_company
 from src.fetch import FetchError, fetch_annual_report
 from src.multiyear import format_multiyear_markdown, run_multiyear_analysis
 from src.peers import format_peer_comparison_markdown, run_peer_comparison
@@ -100,6 +102,19 @@ def run_analysis(company_or_ticker: str, mode: str, question: str, years: float,
             progress(1.0, desc="Done.")
             return md, files
 
+        elif mode == "Financial model (DCF + comps)":
+            progress(0.05, desc="Fetching report, extracting tables, pulling peer multiples...")
+            model_path = build_model_for_company(
+                company=company_or_ticker, num_peers=int(num_peers), out_dir=OUT_DIR,
+            )
+            progress(0.95, desc="Model built.")
+            md = (f"**Financial model built:** linked 3-statement model, DCF (Gordon growth + exit "
+                  f"multiple), peer comps, sensitivity grids, and a chart dashboard -- all in "
+                  f"`{Path(model_path).name}`. No LLM was used to build this; download it and open "
+                  f"in Excel/LibreOffice/Google Sheets to see the live formulas.")
+            progress(1.0, desc="Done.")
+            return md, [str(model_path)]
+
         else:
             return f"Unknown mode: {mode}", []
 
@@ -125,7 +140,10 @@ with gr.Blocks(title="Equity Research Copilot") as demo:
     )
     with gr.Row():
         company = gr.Textbox(label="Company name or NSE/BSE ticker", placeholder="e.g. TVS Motor Company, or TVSMOTOR", scale=2)
-        mode = gr.Radio(["Single report", "Multi-year (YoY)", "Peer comparison"], value="Single report", label="Mode", scale=2)
+        mode = gr.Radio(
+            ["Single report", "Multi-year (YoY)", "Peer comparison", "Financial model (DCF + comps)"],
+            value="Single report", label="Mode", scale=2,
+        )
     with gr.Row():
         years = gr.Slider(2, 3, value=2, step=1, label="Years to fetch (multi-year mode only)")
         num_peers = gr.Slider(1, 3, value=2, step=1, label="Number of peers (peer-comparison mode only)")
@@ -145,6 +163,7 @@ with gr.Blocks(title="Equity Research Copilot") as demo:
         examples=[
             ["TVS Motor Company", "Single report", "What are the key risk factors mentioned in the report?", 2, 2],
             ["TVS Motor Company", "Peer comparison", "", 2, 2],
+            ["TVS Motor Company", "Financial model (DCF + comps)", "", 2, 2],
         ],
         inputs=[company, mode, question, years, num_peers],
     )
