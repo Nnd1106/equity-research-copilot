@@ -1,0 +1,74 @@
+name: Annual Report Research
+
+on:
+  workflow_dispatch:
+    inputs:
+      company:
+        description: "Company name (e.g. 'TVS Motor Company'). Leave blank if using ticker."
+        required: false
+        default: ""
+      ticker:
+        description: "NSE/BSE ticker (e.g. 'TVSMOTOR'). Leave blank if using company name."
+        required: false
+        default: ""
+      question:
+        description: "Question to ask about the annual report"
+        required: true
+      pdf_url:
+        description: "Optional: direct PDF URL, used instead of auto-fetch"
+        required: false
+        default: ""
+      top_k:
+        description: "Number of retrieved passages"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Cache Hugging Face models (embedding + LLM)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-v1
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+
+      - name: Run research pipeline
+        run: |
+          mkdir -p output
+          python -m src.pipeline \
+            ${{ inputs.company != '' && format('--company "{0}"', inputs.company) || '' }} \
+            ${{ inputs.ticker != '' && format('--ticker "{0}"', inputs.ticker) || '' }} \
+            ${{ inputs.pdf_url != '' && format('--pdf-url "{0}"', inputs.pdf_url) || '' }} \
+            --question "${{ inputs.question }}" \
+            --top-k "${{ inputs.top_k }}" \
+            --out output/answer.md
+
+      - name: Upload answer as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-answer
+          path: output/answer.md
+          if-no-files-found: warn

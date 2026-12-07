@@ -1,0 +1,11 @@
+requests>=2.31
+pypdf>=4.0
+sentence-transformers>=2.7
+faiss-cpu>=1.8
+huggingface_hub>=0.23
+numpy>=1.26
+psutil>=5.9
+
+# llama-cpp-python has no plain-PyPI wheels; install it separately with:
+#   pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+# (done as a separate step in the CI workflow and documented in the README)
