@@ -1,0 +1,95 @@
+name: Full Equity Research Analysis
+
+# Phase 2 feature set: financial-table extraction, red-flag scan, sentiment
+# ensemble, and RAG Q&A, in single-report, multi-year or peer-comparison
+# mode. This is in addition to the original "Annual Report Research"
+# workflow (research.yml), which keeps working unchanged for anyone who
+# just wants a quick cited Q&A answer.
+#
+# This workflow runs more models than the original one (Table Transformer +
+# FinBERT/ModernBERT, loaded and unloaded sequentially alongside the LLM to
+# stay within the runner's ~7GB RAM -- see src/analysis.py), and multi-year/
+# peer modes repeat the whole analysis 2-3x, so expect noticeably longer
+# runs than the single-report Q&A workflow. Still well within the 6-hour
+# free-runner job limit for the company sizes this project targets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Analysis mode"
+        required: true
+        type: choice
+        options: [single, multiyear, peer]
+        default: single
+      company:
+        description: "Company name (e.g. 'TVS Motor Company'). Leave blank if using ticker."
+        required: false
+        default: ""
+      ticker:
+        description: "NSE/BSE ticker (e.g. 'TVSMOTOR'). Leave blank if using company name."
+        required: false
+        default: ""
+      question:
+        description: "Optional question to ask about the report(s)"
+        required: false
+        default: ""
+      years:
+        description: "Multi-year mode: number of years of filings to fetch"
+        required: false
+        default: "2"
+      num_peers:
+        description: "Peer mode: number of sector peers to compare against"
+        required: false
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  full-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Cache Hugging Face models (embedding + LLM + table + sentiment)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-v2
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run full analysis
+        run: |
+          mkdir -p output
+          python -m src.cli_analyze \
+            --mode "${{ inputs.mode }}" \
+            ${{ inputs.company != '' && format('--company "{0}"', inputs.company) || '' }} \
+            ${{ inputs.ticker != '' && format('--ticker "{0}"', inputs.ticker) || '' }} \
+            ${{ inputs.question != '' && format('--question "{0}"', inputs.question) || '' }} \
+            --years "${{ inputs.years }}" \
+            --num-peers "${{ inputs.num_peers }}" \
+            --out-dir output
+
+      - name: Upload results as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-analysis-results
+          path: |
+            output/*.md
+            output/*.xlsx
+          if-no-files-found: warn

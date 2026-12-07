@@ -50,9 +50,7 @@ jobs:
           key: hf-models-v1
 
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+        run: pip install -r requirements.txt
 
       - name: Run research pipeline
         run: |

@@ -1,3 +1,15 @@
+---
+title: Equity Research Copilot
+emoji: 📊
+colorFrom: blue
+colorTo: indigo
+sdk: gradio
+sdk_version: 4.44.1
+app_file: app.py
+pinned: false
+license: mit
+---
+
 # Equity Research Copilot
 
 A free, fully open-source RAG (retrieval-augmented generation) assistant for
@@ -12,8 +24,17 @@ name or ticker and a question, and it will:
    page number(s) it used — no hallucinated answers, no paid APIs, no API
    keys.
 
-Runs entirely on free infrastructure: your own machine, or GitHub Actions'
-free hosted runners (works on a public repo's unlimited free minutes).
+On top of that base pipeline, it also: extracts financial-statement tables
+to Excel, scans for forensic/red-flag language, scores MD&A sentiment with
+an ensemble of two finance-tuned models, supports multi-year (YoY) and
+peer-comparison modes, rolls everything into a one-page research note, and
+ships a Gradio UI deployable to a free Hugging Face Space. See
+[**Phase 2 features**](#phase-2-features-tables-red-flags-sentiment-multi-year-peer-comparison-research-note-ui)
+below.
+
+Runs entirely on free infrastructure: your own machine, GitHub Actions'
+free hosted runners (unlimited minutes on a public repo), or a free-tier
+Hugging Face Space.
 
 ## How it works
 
@@ -111,13 +132,14 @@ slower run — GitHub Actions' 6-hour job limit leaves a lot of headroom).
 git clone <this-repo>
 cd equity-research-copilot
 pip install -r requirements.txt
-pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 ```
 
-(`llama-cpp-python` has no plain wheel on PyPI — it would otherwise build
-from source, which is slow and, on Windows, can fail due to path-length
-limits in its vendored `llama.cpp` source tree. The command above installs
-a prebuilt CPU wheel instead, and is what the CI workflow does too.)
+(`requirements.txt` includes a `--extra-index-url` line pointing at
+`llama-cpp-python`'s own prebuilt-wheel index, since it has no plain wheel on
+PyPI — building from source is slow and, on Windows, can fail due to
+path-length limits in its vendored `llama.cpp` source tree. `pip install -r
+requirements.txt` picks up prebuilt CPU wheels automatically; this is also
+exactly what the CI workflows and the Hugging Face Space build do.)
 
 ## Running locally
 
@@ -153,27 +175,196 @@ runs reuse the cache.
 
 ## Benchmark: actual GitHub Actions free-runner numbers
 
-<!-- BENCHMARK_RESULTS -->
+All numbers below are from real runs of this workflow on a GitHub Actions
+`ubuntu-latest` hosted runner (2 cores, ~7GB RAM, no GPU) against TVS Motor
+Company's annual report (429 chunks, 20.6MB PDF), with the LLM and embedding
+model already warm-cached:
+
+| Question | fetch | parse | embed+index | llm load | generate | **total** | **peak RAM** |
+|---|---|---|---|---|---|---|---|
+| "What are the key risk factors mentioned in the report?" | 2.3s | 13.7s | 60.0s | 15.4s | 198.2s | **289.6s** | **5,450.9 MB** |
+| "Summarize what management said about margins and outlook for the coming year in the MD&A section." | 3.2s | 10.4s | 47.3s | 12.0s | 167.4s | **240.3s** | **5,470.6 MB** |
+| "What was the company's revenue from operations and net profit for the most recent financial year?" | 3.9s | 10.6s | 45.4s | 1.3s | 405.7s | **466.9s** | **5,598.4 MB** |
+| "What did management say about margins next year?" | 2.2s | 13.8s | 52.5s | 1.4s | 410.7s | **480.6s** | **5,561.1 MB** |
+
+Takeaways:
+- **Peak RAM stays around 5.5GB**, comfortably inside the ~7GB free-runner
+  budget, with headroom to spare.
+- **Total time per question is well under the 6-hour job limit** (under 8
+  minutes even for the slowest run) — the free-runner constraint is not a
+  real bottleneck here.
+- `embed_index_s` includes chunking + embedding the *entire* document, not
+  just the question — it's paid once per company (cached under
+  `data/<slug>/index/`), not per question, if you ask multiple questions
+  against the same report in one run.
+- Generate time varies a lot (167s–411s) depending on how much the model
+  "has to say" and how many stop-sequence retries happen — not purely a
+  function of question complexity.
+
+## Phase 2 features: tables, red flags, sentiment, multi-year, peer comparison, research note, UI
+
+Everything below runs **alongside** the original Q&A pipeline (same fetch,
+same FAISS index, same LLM) — nothing from Phase 1 was removed or replaced.
+`src/pipeline.py` (quick Q&A only) still works exactly as before; the new
+`src/cli_analyze.py` and `app.py` add the full feature set on top via
+`src/analysis.py`.
+
+### 1. Financial-statement table extraction
+
+`src/tables.py` detects and extracts Balance Sheet / Profit & Loss / Cash
+Flow tables **from the PDF's real text layer** (not OCR): it renders each
+candidate page to an image, runs Microsoft's
+[Table Transformer](https://github.com/microsoft/table-transformer)
+(`microsoft/table-transformer-detection` +
+`-structure-recognition`, ~28.8M params each, CPU-friendly) to find the
+table and its row/column grid, then maps the PDF's actual word bounding
+boxes into that grid — so every number extracted is read directly from the
+document, not guessed.
+
+Each table is typed (Balance Sheet / P&L / Cash Flow) by matching keyword
+signatures in its own extracted cell content — an earlier approach that
+tried to match a table to the nearest heading by *position* on the page
+turned out to be unreliable (PyMuPDF's `search_for()` returned identical
+bounding boxes for two different headings on the same page of this
+document, silently mislabeling every table), so this was replaced with
+content-based classification, which is more robust because it doesn't
+depend on page layout at all.
+
+**Verified on TVS Motor's real annual report:** Balance Sheet, Profit and
+Loss, and Cash Flow tables were all correctly identified and labeled, with
+numbers matching the source PDF (e.g. Revenue from operations
+₹47,270.32 cr vs. ₹36,251.32 cr prior year, extracted directly from the
+table — matching the LLM's independently-retrieved answer to the same
+question).
+
+**Honest limitation:** the *Cash Flow Statement* specifically was not
+reliably captured in testing — the page-candidate search also matches
+smaller borrowings-reconciliation sub-tables that happen to contain
+"cash flow" nearby, and those get extracted instead of (or in addition to)
+the main statement. Treat the Cash Flow sheet in `financial_tables.xlsx` as
+unreliable until manually checked; Balance Sheet and P&L extraction were
+materially more reliable in testing. Column-splitting can also be
+imprecise on dense multi-column tables — `financial_tables.xlsx` always
+includes a README sheet restating these caveats, and every number should
+be spot-checked against the source PDF before being used for analysis.
+
+### 2. Red-flag / forensic-accounting scanner
+
+`src/redflags.py` runs a semantic + keyword screen over the report's own
+text for six categories: auditor qualifications, going-concern language,
+related-party transactions, accounting-policy changes, contingent
+liabilities, and debt-covenant language. Every category is always reported
+— either the matched passage(s) with page citations, or an explicit "no
+flags found" — never silently skipped. Known false-positive patterns (e.g.
+every *unqualified* auditor's report contains standard going-concern
+*assessment* boilerplate that matches the going-concern keywords but isn't
+itself a red flag) are called out inline per category.
+
+### 3. Financial sentiment ensemble
+
+`src/sentiment.py` scores MD&A/outlook passages with an ensemble of
+`ProsusAI/finbert` and a ModernBERT-based financial sentiment model
+(`AnkitAI/FinSense-ModernBERT-Financial-News-Sentiment-Analysis`), averaging
+both models' probabilities — the same ensembling approach as the author's
+existing `financial-sentiment-analyzer` project, reused rather than
+reinvented.
+
+### 4. Multi-year (YoY) mode
+
+`src/multiyear.py` fetches the last 2-3 annual reports for one company
+(`fetch.fetch_annual_reports_multi`) and runs the full analysis on each,
+then summarizes how sentiment, red flags, and risk-factor language changed
+year over year. It also reads the **latest** filing's own current/prior-year
+comparative columns (Indian annual reports already show both years side by
+side in every statement) as a free, independent cross-check on top of the
+separate-filing comparison.
+
+### 5. Peer / sector comparison mode
+
+`src/peers.py` discovers 2-3 sector peers via screener.in's own
+"Peer comparison" table (`fetch.find_peers`) and runs the same
+analysis/question across the primary company and its peers side by side.
+One peer's fetch/analysis failing doesn't abort the others — it's recorded
+as a skipped peer with the error, and the comparison continues.
+
+### 6. One-page research note
+
+`src/research_note.py` assembles key financials (from the extracted
+tables), the sentiment read, top risk factors, and the red-flag screen into
+one clean note — both as Markdown and as a styled one-page `.xlsx` (colored
+section headers, conditional formatting on the sentiment/red-flag cells) —
+rather than a dump of raw tool output.
+
+### 7. Hugging Face Spaces UI
+
+`app.py` is a Gradio interface (company/ticker input, mode picker for
+single/multi-year/peer, optional question, downloadable research note and
+tables) that reuses every module above — nothing is reimplemented for the
+UI. See **[DEPLOY_SPACE.md](DEPLOY_SPACE.md)** for how to push it to a free
+Hugging Face CPU Space (I don't have Hugging Face credentials in this
+environment, so I could not create/deploy the Space myself — the deploy doc
+gives the exact 2-minute process). This is in addition to the GitHub Actions
+path, which keeps working unchanged for headless/scheduled use.
+
+### Running the Phase 2 features
+
+```bash
+# Single report: tables + red flags + sentiment + risk Q&A + research note
+python -m src.cli_analyze --mode single --company "TVS Motor Company" \
+  --question "What is the EBITDA margin and how did it change YoY?"
+
+# Multi-year (fetches 2 years by default)
+python -m src.cli_analyze --mode multiyear --ticker TVSMOTOR --years 2
+
+# Peer comparison (2 peers by default, via screener.in's own grouping)
+python -m src.cli_analyze --mode peer --company "TVS Motor Company" --num-peers 2
+```
+
+Or trigger the **Full Equity Research Analysis** GitHub Actions workflow
+(`.github/workflows/full-analysis.yml`) the same way as the original
+workflow, with a `mode` picker (single/multiyear/peer).
 
 ## Known limitations (summary)
 
 - Auto-fetch depends on screener.in's public pages; if that layout changes
-  or a company isn't covered, use `--pdf-url`/`--local-file`.
+  or a company isn't covered, use `--pdf-url`/`--local-file` (single-report
+  mode only — multi-year/peer modes always auto-fetch).
 - No OCR — scanned/image-only annual reports won't parse.
 - The 3B-parameter CPU LLM can answer direct factual questions well but is
   not a substitute for professional judgment on nuanced/synthesis-heavy
   questions. Always check the cited page(s).
+- Table extraction is genuinely best-effort: Balance Sheet and P&L were
+  reliable in testing, Cash Flow Statement extraction was not (see above) —
+  always verify extracted numbers against the source PDF.
+- The red-flag scanner is a lightweight keyword+retrieval screen, not a
+  substitute for reading the full notes to accounts and auditor's report;
+  it can both miss real issues and flag boilerplate as a false positive.
+- Multi-year and peer-comparison modes repeat the full (slow) single-report
+  analysis 2-3x — expect proportionally longer runs.
+- A free Hugging Face CPU Space has no GPU and is often slower than even
+  the GitHub Actions free runner in practice; see DEPLOY_SPACE.md.
 - This is a research-reading aid, not investment advice.
 
 ## Repo layout
 
 ```
 src/
-  fetch.py        # company -> annual report PDF
-  parse.py        # PDF -> page-tracked chunks
-  embed_index.py  # chunks -> FAISS index (bge-small-en-v1.5)
-  retrieve.py     # question -> top-k relevant chunks
-  generate.py     # chunks + question -> grounded answer (Qwen2.5-3B GGUF)
-  pipeline.py     # CLI wiring all of the above together
-.github/workflows/research.yml   # workflow_dispatch pipeline runner
+  fetch.py          # company -> annual report PDF (incl. multi-year, peer discovery)
+  parse.py          # PDF -> page-tracked chunks
+  embed_index.py    # chunks -> FAISS index (bge-small-en-v1.5)
+  retrieve.py       # question -> top-k relevant chunks
+  generate.py       # chunks + question -> grounded answer (Qwen2.5-3B GGUF)
+  pipeline.py       # original CLI: quick Q&A only (Phase 1)
+  tables.py         # PDF -> extracted financial-statement tables (Table Transformer)
+  redflags.py       # forensic/red-flag scanner over the report's own text
+  sentiment.py      # FinBERT + ModernBERT sentiment ensemble on MD&A/outlook
+  analysis.py       # ties tables+redflags+sentiment+RAG together for one report
+  multiyear.py      # multi-year (YoY) orchestration
+  peers.py          # peer/sector comparison orchestration
+  research_note.py  # one-page research note (Markdown + styled .xlsx)
+  cli_analyze.py    # CLI for the full Phase 2 feature set (single/multiyear/peer)
+app.py              # Gradio UI for Hugging Face Spaces
+.github/workflows/research.yml       # Phase 1: quick cited Q&A, workflow_dispatch
+.github/workflows/full-analysis.yml  # Phase 2: full analysis, workflow_dispatch
+DEPLOY_SPACE.md     # how to push app.py to a free Hugging Face Space
 ```
