@@ -156,7 +156,7 @@ def main(argv=None) -> None:
     parser.add_argument("--pdf-url", help="Direct URL to an annual report PDF (bypasses auto-fetch)")
     parser.add_argument("--local-file", help="Path to a local annual report PDF (bypasses auto-fetch)")
     parser.add_argument("--question", required=True, help="Natural-language question about the report")
-    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--rebuild-index", action="store_true", help="Force re-parsing/re-embedding even if a cached index exists")
     parser.add_argument("--refetch", action="store_true", help="Force re-downloading the PDF even if cached")
