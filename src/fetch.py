@@ -84,13 +84,13 @@ def resolve_company(query: str) -> dict:
     return results[0]
 
 
-def find_latest_annual_report(screener_slug_url: str) -> ReportMatch:
-    """Parse a screener.in company page and return the newest annual report link."""
+def _screener_page_html(screener_slug_url: str) -> tuple[str, str]:
+    """Fetch the screener.in company page (consolidated preferred, standalone
+    fallback), returning (html, url_used)."""
     candidate_paths = [screener_slug_url]
     if not screener_slug_url.rstrip("/").endswith("consolidated"):
         candidate_paths.append(screener_slug_url.rstrip("/") + "/consolidated/")
     else:
-        # also try the standalone page as a fallback
         candidate_paths.append(screener_slug_url.replace("/consolidated/", "/"))
 
     last_error = None
@@ -100,35 +100,84 @@ def find_latest_annual_report(screener_slug_url: str) -> ReportMatch:
         if resp.status_code != 200:
             last_error = f"HTTP {resp.status_code} for {url}"
             continue
-        match = _parse_annual_reports_section(resp.text)
-        if match:
-            return match
-        last_error = f"page loaded but no 'Annual reports' section found at {url}"
-
-    raise FetchError(
-        "Could not find an annual report link on screener.in "
-        f"({screener_slug_url}): {last_error}. The company page may not "
-        "publish a standard documents section. Use --pdf-url or "
-        "--local-file to supply the report directly."
-    )
+        return resp.text, url
+    raise FetchError(f"Could not load screener.in page for {screener_slug_url}: {last_error}")
 
 
-def _parse_annual_reports_section(html: str) -> ReportMatch | None:
+def find_annual_reports(screener_slug_url: str, limit: int = 1) -> list[ReportMatch]:
+    """Parse a screener.in company page and return up to `limit` annual report
+    links, newest first."""
+    html, url = _screener_page_html(screener_slug_url)
+    matches = _parse_annual_reports_section(html, limit=limit)
+    if not matches:
+        raise FetchError(
+            f"Could not find an annual report link on screener.in page {url}. "
+            "The company page may not publish a standard documents section. "
+            "Use --pdf-url or --local-file to supply the report directly."
+        )
+    return matches
+
+
+def find_latest_annual_report(screener_slug_url: str) -> ReportMatch:
+    return find_annual_reports(screener_slug_url, limit=1)[0]
+
+
+def _parse_annual_reports_section(html: str, limit: int = 1) -> list[ReportMatch]:
     # Isolate the "documents annual-reports" block to avoid matching
     # unrelated PDF links elsewhere on the page (credit ratings, concalls...).
     section_start = html.find('class="documents annual-reports')
     if section_start == -1:
-        return None
-    # The block ends at the next sibling "documents" div or a reasonable window.
-    window = html[section_start : section_start + 6000]
-    # First <a href="...">Annual Report YYYY</a> in the block is the newest.
-    link_match = re.search(
-        r'<a\s+href="([^"]+)"[^>]*>\s*(Annual Report[^<]*)</a>', window
-    )
-    if not link_match:
-        return None
-    pdf_url, label = link_match.group(1), link_match.group(2).strip()
-    return ReportMatch(company_name="", screener_slug="", pdf_url=pdf_url, label=label)
+        return []
+    window = html[section_start : section_start + 2000 * max(limit, 4)]
+    matches = re.findall(r'<a\s+href="([^"]+)"[^>]*>\s*(Annual Report[^<]*)</a>', window)
+    results = []
+    for pdf_url, label in matches[:limit]:
+        results.append(ReportMatch(company_name="", screener_slug="", pdf_url=pdf_url, label=label.strip()))
+    return results
+
+
+def find_peers(screener_slug_url: str, limit: int = 3) -> list[dict]:
+    """Parse screener.in's 'Peer comparison' table and return up to `limit`
+    peer companies (excluding the company itself) as
+    [{"name": ..., "screener_url": "/company/SLUG/consolidated/"}, ...].
+    screener.in groups companies by its own industry classification, which is
+    a reasonable free proxy for "sector peers" -- it is not guaranteed to
+    match a human analyst's peer set exactly."""
+    # The peer table renders fully on screener's standalone (non-consolidated)
+    # page; the consolidated view truncates it to one row in testing.
+    standalone_url = re.sub(r"/consolidated/?$", "/", screener_slug_url.rstrip("/") + "/")
+    url = urljoin(SCREENER_BASE, standalone_url)
+    resp = _get(url)
+    if resp.status_code != 200:
+        raise FetchError(f"Could not load screener.in page {url} for peer discovery: HTTP {resp.status_code}")
+    html = resp.text
+    idx = html.lower().find("peer comparison")
+    if idx == -1:
+        raise FetchError(f"No 'Peer comparison' section found on {url}")
+    window = html[idx : idx + 40000]
+    rows = re.findall(r'<a href="(/company/[^"]+)"[^>]*>\s*([^<]+?)\s*</a>', window)
+    # The company's own slug is the segment right after "/company/", not the
+    # trailing "/consolidated/" every link in this table happens to share.
+    own_match = re.match(r"/company/([^/]+)/", screener_slug_url)
+    own_slug = own_match.group(1).upper() if own_match else ""
+    peers = []
+    seen = set()
+    for href, name in rows:
+        slug_match = re.match(r"/company/([^/]+)/", href)
+        if not slug_match:
+            continue
+        slug = slug_match.group(1)
+        if slug.upper() == own_slug or slug in seen or slug.isdigit():
+            continue
+        if "#" in name or name.strip().lower().startswith("view "):
+            continue  # e.g. "View Consolidated" self-link
+        seen.add(slug)
+        peers.append({"name": name.strip(), "screener_url": href})
+        if len(peers) >= limit:
+            break
+    if not peers:
+        raise FetchError(f"'Peer comparison' section on {url} had no usable peer rows")
+    return peers
 
 
 def download_pdf(url: str, dest_path: Path) -> Path:
@@ -178,3 +227,39 @@ def fetch_annual_report(
     match = resolve_company(query)
     report = find_latest_annual_report(match["url"])
     return download_pdf(report.pdf_url, out_path)
+
+
+def fetch_annual_reports_multi(
+    out_dir: Path,
+    years: int = 2,
+    company: str | None = None,
+    ticker: str | None = None,
+) -> list[tuple[str, Path]]:
+    """Fetch the `years` most recent annual reports for one company.
+
+    Returns [(label, pdf_path), ...] newest first, e.g.
+    [("Annual Report 2026", .../2026/annual_report.pdf), ("Annual Report 2025", ...)].
+    Raises FetchError if fewer than `years` reports could be found/downloaded
+    (it still returns whatever it did manage, via the exception's .partial
+    attribute is not used here for simplicity -- callers should catch and
+    decide whether to proceed with fewer years).
+    """
+    query = ticker or company
+    if not query:
+        raise FetchError("Provide --company or --ticker for multi-year fetch")
+    match = resolve_company(query)
+    reports = find_annual_reports(match["url"], limit=years)
+    if len(reports) < years:
+        raise FetchError(
+            f"Only found {len(reports)} of the requested {years} annual reports "
+            f"for '{query}' on screener.in."
+        )
+    results = []
+    for report in reports:
+        year_label = re.search(r"(\d{4})", report.label)
+        folder = year_label.group(1) if year_label else report.label.replace(" ", "_")
+        dest = out_dir / folder / "annual_report.pdf"
+        if not dest.exists():
+            download_pdf(report.pdf_url, dest)
+        results.append((report.label, dest))
+    return results

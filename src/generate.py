@@ -80,6 +80,14 @@ def generate_answer(llm: Llama, prompt: str, max_tokens: int = 512) -> str:
         temperature=0.1,
         repeat_penalty=1.3,  # small CPU models can loop on repeated citations otherwise
         frequency_penalty=0.3,
-        stop=["Question:", "=== END"],
+        stop=["Question:", "=== END", "\nUser:", "\nQuestion", "\nClaim:", "\n---"],
     )
-    return result["choices"][0]["text"].strip()
+    text = result["choices"][0]["text"].strip()
+    # Belt-and-suspenders: small models sometimes free-run into a fabricated
+    # follow-up Q&A turn even past the stop sequences above (token-boundary
+    # misses). Cut at the first sign of that pattern if it slipped through.
+    for marker in ("\nUser:", "\nQuestion:", "\nClaim:", "\n\n---", "\nUser "):
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].strip()
+    return text
