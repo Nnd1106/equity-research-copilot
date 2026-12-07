@@ -229,6 +229,14 @@ def fetch_annual_report(
     return download_pdf(report.pdf_url, out_path)
 
 
+def fetch_from_screener_url(out_path: Path, screener_url: str) -> Path:
+    """Fetch the latest annual report for a company we already have a
+    screener.in URL for (used for peer-comparison mode, where find_peers()
+    already resolved each peer -- no need to re-run name search)."""
+    report = find_latest_annual_report(screener_url)
+    return download_pdf(report.pdf_url, out_path)
+
+
 def fetch_annual_reports_multi(
     out_dir: Path,
     years: int = 2,

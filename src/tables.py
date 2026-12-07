@@ -48,6 +48,23 @@ STATEMENT_HEADERS = {
     "Cash Flow": [r"cash flow statement", r"statement of cash flow"],
 }
 
+CONTENT_SIGNATURES = {
+    "Balance Sheet": ["non-current assets", "current assets", "total equity and liabilities", "equity and liabilities"],
+    "Profit and Loss": ["revenue from operations", "total income", "profit before tax", "earnings per equity share"],
+    "Cash Flow": ["cash flow from operating activities", "cash flow from investing", "cash flow from financing", "net increase in cash"],
+}
+
+
+def classify_table_content(df) -> str | None:
+    """Classify an extracted table by keyword signatures in its own cell
+    text -- more reliable here than page-heading position (see note at the
+    call site)."""
+    blob = " ".join(str(v).lower() for v in df.astype(str).values.flatten())
+    blob += " " + " ".join(str(c).lower() for c in df.columns)
+    scores = {stmt: sum(1 for kw in kws if kw in blob) for stmt, kws in CONTENT_SIGNATURES.items()}
+    best = max(scores, key=scores.get)
+    return best if scores[best] > 0 else None
+
 
 @dataclass
 class ExtractedTable:
@@ -56,37 +73,57 @@ class ExtractedTable:
     dataframe: pd.DataFrame
 
 
-HEADING_WINDOW = 60  # a real statement page has its title as the first heading line;
-# the same phrase showing up hundreds of characters into auditor's-report prose
-# (e.g. "...comprise the balance sheet as at...") is a false positive.
+# A real statement heading is immediately followed by "as at" (balance sheet)
+# or "for the year ended" (P&L / cash flow) within a short window -- that
+# distinguishes the actual table heading from the same phrase appearing deep
+# in auditor's-report prose ("...comprise the balance sheet as at...", which
+# also happens to be followed by "as at", so we additionally require the
+# heading phrase to start at the beginning of a line).
+HEADING_FOLLOWUP = r"\s*\n?\s*(as at|for the year ended)"
 
 
-def find_candidate_pages(pages: list[tuple[int, str]], max_per_statement: int = 3) -> dict[int, str]:
-    """Return {page_number: statement_type} for pages whose text *starts with*
-    a known financial-statement heading (not just mentions it in prose
-    elsewhere on the page), capped per statement type (standalone +
-    consolidated versions of the same statement both get included)."""
-    found: dict[int, str] = {}
+def find_statement_headings(text: str) -> list[tuple[int, str]]:
+    """Return [(char_offset, statement_type), ...] for every real statement
+    heading found anywhere in the page text, sorted by position -- a single
+    PDF page can contain more than one statement (short statements are
+    sometimes packed together by the report's layout)."""
+    lower = text.lower()
+    hits = []
+    for stmt_type, patterns in STATEMENT_HEADERS.items():
+        for p in patterns:
+            for m in re.finditer(r"(?:^|\n)\s*" + p + HEADING_FOLLOWUP, lower):
+                hits.append((m.start(), stmt_type))
+    hits.sort(key=lambda h: h[0])
+    return hits
+
+
+def find_candidate_pages(pages: list[tuple[int, str]], max_per_statement: int = 3) -> dict[int, list[str]]:
+    """Return {page_number: [statement_type, ...]} for pages containing one
+    or more real financial-statement headings, capped per statement type
+    (standalone + consolidated versions both get included, up to the cap)."""
+    found: dict[int, list[str]] = {}
     counts = {k: 0 for k in STATEMENT_HEADERS}
     for page_num, text in pages:
-        lower = text.lower()
-        head = lower[:HEADING_WINDOW]
-        for stmt_type, patterns in STATEMENT_HEADERS.items():
+        headings = find_statement_headings(text)
+        page_types = []
+        for _, stmt_type in headings:
             if counts[stmt_type] >= max_per_statement:
                 continue
-            if any(re.search(p, head) for p in patterns):
-                found[page_num] = stmt_type
-                counts[stmt_type] += 1
-                break
+            page_types.append(stmt_type)
+            counts[stmt_type] += 1
+        if page_types:
+            found[page_num] = page_types
     return found
 
 
 class TableExtractor:
-    def __init__(self):
+    def __init__(self, det_threshold: float = 0.5, struct_threshold: float = 0.3):
         import torch
         from transformers import AutoImageProcessor, TableTransformerForObjectDetection
 
         self.torch = torch
+        self.det_threshold = det_threshold
+        self.struct_threshold = struct_threshold
         print("[tables] loading Table Transformer detection + structure-recognition models...", file=sys.stderr)
         self.det_processor = AutoImageProcessor.from_pretrained(DETECTION_MODEL)
         self.det_model = TableTransformerForObjectDetection.from_pretrained(DETECTION_MODEL).eval()
@@ -110,50 +147,32 @@ class TableExtractor:
             for score, lbl, box in zip(results["scores"], results["labels"], results["boxes"])
         ]
 
-    def extract_page(self, pdf_path: Path, page_num: int, statement_type: str) -> ExtractedTable | None:
-        from PIL import Image
+    def _extract_one_table(self, image, pdf_words, det_box, zoom) -> pd.DataFrame | None:
+        from PIL import Image as _  # noqa: F401 (image already a PIL.Image)
 
-        doc = fitz.open(str(pdf_path))
-        page = doc[page_num - 1]
-        zoom = RENDER_DPI / 72
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-
-        tables = self._detect(self.det_processor, self.det_model, image, threshold=0.7)
-        tables = [t for t in tables if t["label"].lower() == "table"]
-        if not tables:
-            doc.close()
-            return None
-        table = max(tables, key=lambda t: t["score"])
-        x0, y0, x1, y1 = table["box"]
+        x0, y0, x1, y1 = det_box
         pad = 10
         crop_box = (max(0, x0 - pad), max(0, y0 - pad), min(image.width, x1 + pad), min(image.height, y1 + pad))
         crop = image.crop(crop_box)
 
-        features = self._detect(self.struct_processor, self.struct_model, crop, threshold=0.5)
+        features = self._detect(self.struct_processor, self.struct_model, crop, threshold=self.struct_threshold)
         rows = sorted([f for f in features if f["label"] == "table row"], key=lambda f: f["box"][1])
         cols = sorted([f for f in features if f["label"] == "table column"], key=lambda f: f["box"][0])
-        doc.close()
         if not rows or not cols:
             return None
 
         def to_pdf_space(box_in_crop):
             bx0, by0, bx1, by1 = box_in_crop
-            px0 = (bx0 + crop_box[0]) / zoom
-            py0 = (by0 + crop_box[1]) / zoom
-            px1 = (bx1 + crop_box[0]) / zoom
-            py1 = (by1 + crop_box[1]) / zoom
-            return px0, py0, px1, py1
+            return (
+                (bx0 + crop_box[0]) / zoom, (by0 + crop_box[1]) / zoom,
+                (bx1 + crop_box[0]) / zoom, (by1 + crop_box[1]) / zoom,
+            )
 
         row_boxes = [to_pdf_space(r["box"]) for r in rows]
         col_boxes = [to_pdf_space(c["box"]) for c in cols]
 
-        doc2 = fitz.open(str(pdf_path))
-        words = doc2[page_num - 1].get_text("words")  # (x0,y0,x1,y1, word, block, line, word_no)
-        doc2.close()
-
         grid = [["" for _ in col_boxes] for _ in row_boxes]
-        for wx0, wy0, wx1, wy1, word, *_ in words:
+        for wx0, wy0, wx1, wy1, word, *_ in pdf_words:
             cx, cy = (wx0 + wx1) / 2, (wy0 + wy1) / 2
             row_idx = _find_band(row_boxes, cy, axis="y")
             col_idx = _find_band(col_boxes, cx, axis="x")
@@ -165,20 +184,59 @@ class TableExtractor:
         if len(df) > 1:
             df.columns = df.iloc[0]
             df = df[1:].reset_index(drop=True)
-        return ExtractedTable(page=page_num, statement_type=statement_type, dataframe=df)
+        return df
+
+    def extract_page(self, pdf_path: Path, page_num: int, page_text: str, statement_types: list[str]) -> list[ExtractedTable]:
+        """Detect every table on the page and assign each to the statement
+        type whose heading sits closest above it in the PDF (by actual text
+        position, not just reading order) -- a PDF page sometimes holds more
+        than one short statement (e.g. Balance Sheet immediately followed by
+        P&L), and the table detector does not always find as many table
+        regions as there are headings, so index-order pairing is unreliable."""
+        from PIL import Image
+
+        doc = fitz.open(str(pdf_path))
+        page = doc[page_num - 1]
+        zoom = RENDER_DPI / 72
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        pdf_words = page.get_text("words")  # (x0,y0,x1,y1, word, block, line, word_no)
+        doc.close()
+
+        detections = self._detect(self.det_processor, self.det_model, image, threshold=self.det_threshold)
+        detections = [t for t in detections if t["label"].lower() == "table"]
+        if not detections:
+            return []
+        detections.sort(key=lambda t: t["box"][1])  # top-to-bottom
+
+        results = []
+        fallback_type = statement_types[0] if statement_types else "Unclassified"
+        for det in detections:
+            df = self._extract_one_table(image, pdf_words, det["box"], zoom)
+            if df is None or df.empty:
+                continue
+            # Classify by the table's own extracted content rather than by
+            # heading position on the page: PyMuPDF's search_for() proved
+            # unreliable at pinpointing which of two close-together headings
+            # (e.g. Balance Sheet immediately followed by P&L on one PDF
+            # page) belongs to which detected table, whereas the numbers and
+            # row labels actually extracted are an unambiguous signal.
+            stmt_type = classify_table_content(df) or fallback_type
+            results.append(ExtractedTable(page=page_num, statement_type=stmt_type, dataframe=df))
+        return results
 
     def extract_all(self, pdf_path: Path, pages: list[tuple[int, str]]) -> list[ExtractedTable]:
         candidates = find_candidate_pages(pages)
+        page_text_by_num = dict(pages)
         results = []
-        for page_num, stmt_type in candidates.items():
-            print(f"[tables] scanning p.{page_num} for a {stmt_type} table...", file=sys.stderr)
+        for page_num, stmt_types in candidates.items():
+            print(f"[tables] scanning p.{page_num} for {', '.join(stmt_types)} table(s)...", file=sys.stderr)
             try:
-                table = self.extract_page(pdf_path, page_num, stmt_type)
+                tables = self.extract_page(pdf_path, page_num, page_text_by_num.get(page_num, ""), stmt_types)
             except Exception as exc:
                 print(f"[tables] failed on p.{page_num}: {exc}", file=sys.stderr)
-                table = None
-            if table is not None and not table.dataframe.empty:
-                results.append(table)
+                tables = []
+            results.extend(tables)
         return results
 
 
@@ -196,11 +254,24 @@ def _find_band(boxes, coord, axis):
     return best_idx if best_dist < 15 else None  # 15pt tolerance for near-misses
 
 
+TABLE_NOTES = (
+    "Extracted with Microsoft Table Transformer (detection + structure-recognition) "
+    "reading cell text from the PDF's own text layer, not OCR -- numbers are exact. "
+    "Known accuracy limits: column splitting can be imprecise on dense/merged-header "
+    "tables, a table can be missed entirely on a page where detection confidence is "
+    "low, and on a PDF page that happens to pack two statements very close together "
+    "the statement-type label (sheet name) can be misassigned even when the numbers "
+    "themselves are extracted correctly. Always check the source page number and "
+    "compare a few cells against the PDF before using these numbers in a model."
+)
+
+
 def save_tables_xlsx(tables: list[ExtractedTable], out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
+        pd.DataFrame({"note": [TABLE_NOTES]}).to_excel(writer, sheet_name="README", index=False)
         if not tables:
-            pd.DataFrame({"note": ["No financial-statement tables were detected/extracted. See README limitations."]}).to_excel(writer, sheet_name="Note", index=False)
+            pd.DataFrame({"note": ["No financial-statement tables were detected/extracted in this document."]}).to_excel(writer, sheet_name="Note", index=False)
         used_names = set()
         for t in tables:
             base = t.statement_type[:25]
@@ -210,5 +281,7 @@ def save_tables_xlsx(tables: list[ExtractedTable], out_path: Path) -> Path:
                 name = f"{base} ({n})"
                 n += 1
             used_names.add(name)
-            t.dataframe.to_excel(writer, sheet_name=name, index=False)
+            df = t.dataframe.copy()
+            df.insert(0, "source_pdf_page", t.page)
+            df.to_excel(writer, sheet_name=name, index=False)
     return out_path
