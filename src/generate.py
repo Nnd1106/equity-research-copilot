@@ -36,7 +36,7 @@ def download_llm(repo_id: str = DEFAULT_LLM_REPO, filename: str = DEFAULT_LLM_FI
     return Path(path)
 
 
-def load_llm(model_path: Path, n_ctx: int = 4096) -> Llama:
+def load_llm(model_path: Path, n_ctx: int = 8192) -> Llama:
     global _llm
     if _llm is None:
         _llm = Llama(
@@ -63,10 +63,23 @@ def build_prompt(question: str, retrieved) -> str:
 
 
 def generate_answer(llm: Llama, prompt: str, max_tokens: int = 512) -> str:
+    # Guard against exceeding the model's context window: llama-cpp-python
+    # raises instead of truncating, so clip the prompt ourselves, keeping
+    # the end (the question) and trimming from the excerpts in the middle.
+    n_ctx = llm.n_ctx()
+    budget = n_ctx - max_tokens - 64  # headroom for special/formatting tokens
+    tokens = llm.tokenize(prompt.encode("utf-8"))
+    if len(tokens) > budget:
+        head = tokens[: budget // 2]
+        tail = tokens[-(budget - len(head)) :]
+        prompt = llm.detokenize(head).decode("utf-8", errors="ignore") + "\n...[truncated]...\n" + llm.detokenize(tail).decode("utf-8", errors="ignore")
+
     result = llm(
         prompt,
         max_tokens=max_tokens,
         temperature=0.1,
+        repeat_penalty=1.3,  # small CPU models can loop on repeated citations otherwise
+        frequency_penalty=0.3,
         stop=["Question:", "=== END"],
     )
     return result["choices"][0]["text"].strip()

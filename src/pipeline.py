@@ -167,6 +167,8 @@ def main(argv=None) -> None:
 
     if not (args.company or args.ticker or args.local_file):
         parser.error("one of --company, --ticker, or --local-file is required")
+    if args.pdf_url and not (args.company or args.ticker):
+        parser.error("--pdf-url also requires --company or --ticker (used to name the cache folder)")
 
     result = run(args)
     md = format_markdown(result)
