@@ -72,6 +72,13 @@ def check_font(bold: bool = True) -> Font:
     return Font(color=CHECK_COLOR, bold=bold)
 
 
+HYPERLINK_COLOR = "0563C1"  # Excel's own default hyperlink blue
+
+
+def hyperlink_font(bold: bool = False) -> Font:
+    return Font(color=HYPERLINK_COLOR, underline="single", bold=bold)
+
+
 def placeholder_note_font(italic: bool = True) -> Font:
     return Font(color=PLACEHOLDER_NOTE_COLOR, italic=italic, size=9)
 

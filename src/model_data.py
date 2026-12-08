@@ -186,29 +186,37 @@ BS_RULES = [
 
 
 def _as_current_prior_pair(nums: list[float]) -> tuple[float, float] | None:
-    """A matched row sometimes merges two sub-items into one cell band (a
-    table-extraction artifact), yielding 4 (or more) numbers instead of 2 --
-    e.g. "a. ... 131.12  9,703.16   b. ... 45.51  7,515.75" all in one row.
-    Observed grouping in that case is [all current-year values, then all
-    prior-year values], so split the row's numbers in half and sum each
-    half, rather than assuming the first two numbers are the (current,
-    prior) pair -- that would silently pair a sub-item's current-year value
-    with a *different* sub-item's prior-year value.
+    """A matched row's "Note" column(s) sit between the label and the real
+    current/prior values, and can carry more than one bare reference
+    number -- not just a single note digit, but also a dotted sub-note
+    ("2.1, 2.3"), a lettered sub-note ("22A, 22B"), or, found via Tata
+    Steel's own filing, TWO bare, space-separated reference numbers with
+    no punctuation between them at all ("revenue from operations 26 355
+    1,29,021.35 84,132.92" -- "26" and "355" both precede the real
+    values). NUMBER_RE can't tell any of these apart from a genuine
+    value by shape alone, and MULTI_NOTE_RE above only strips the
+    punctuated shapes, not this bare-pair one.
 
-    A row can also carry one extra leading number ahead of the real values:
-    the statement's own "Note" column (e.g. "finance costs 16 1,227 796" --
-    "16" is a note reference, not a value). NUMBER_RE matches it too since
-    it can't tell a note reference from a genuine small value by shape
-    alone. When the count is odd, drop that one leftover number -- it is
-    always the first one, since the note reference sits between the label
-    and the real current/prior columns."""
-    if len(nums) % 2 == 1 and len(nums) > 1:
-        nums = nums[1:]
-    if len(nums) == 2:
-        return nums[0], nums[1]
-    if len(nums) >= 4 and len(nums) % 2 == 0:
-        half = len(nums) // 2
-        return sum(nums[:half]), sum(nums[half:])
+    Every one of these note-contamination cases found by testing this
+    project against real filings (Infosys, ITC, Tata Steel) shares one
+    property regardless of how many extra numbers precede them or what
+    they look like: the real (current, prior) pair is always the LAST
+    two numbers in the row -- every note/reference number, however many,
+    sits before them, never after. Taking the last two unconditionally
+    is therefore both simpler and more robust than guessing from the
+    total count's parity (an earlier version of this function summed the
+    first/second half of an even-but-larger count instead, reasoning
+    about a hypothetical row that merges two sub-items' current-year and
+    prior-year values side by side -- every real instance of a 4-plus
+    count actually found by testing turned out to be this note-
+    contamination problem instead, which that summing silently
+    corrupted, e.g. returning (381, 213154.27) for Tata Steel's revenue
+    row above -- both numbers wrong, 381 being 26+355 (two note/
+    reference numbers, not a value) and 213154.27 being the real
+    current and prior values added together -- instead of the real
+    (129021.35, 84132.92)."""
+    if len(nums) >= 2:
+        return nums[-2], nums[-1]
     return None
 
 

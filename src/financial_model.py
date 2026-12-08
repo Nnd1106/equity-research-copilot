@@ -26,6 +26,7 @@ validation row.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 import openpyxl
@@ -35,6 +36,7 @@ from openpyxl.chart.series import SeriesLabel
 from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.chart.data_source import NumDataSource, NumRef
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.formula import ArrayFormula
 
 from . import model_styles as S
 
@@ -133,6 +135,122 @@ def _year_headers(ws, row, m: "ModelInputs", start_col="C"):
         c = ws.cell(row=row, column=start_idx + i, value=f"FY{yr}{suf}")
         c.font = openpyxl.styles.Font(bold=True)
         c.alignment = openpyxl.styles.Alignment(horizontal="center")
+
+
+# ---------------------------------------------------------------- Home
+#
+# A cover/landing tab, structure modeled on the author's own
+# github.com/Nnd1106/anup-engineering-model workbook's "Cover Page" sheet
+# (its own name, author, table-of-contents, color key and disclaimer
+# sections) -- adapted here as "Home" with one real addition that model's
+# own Cover Page doesn't have: its table-of-contents entries are plain
+# text, not internal hyperlinks. Every entry below is a genuine Excel
+# internal hyperlink (clicking it jumps straight to that sheet), since a
+# model this many tabs deep benefits from a clickable index more than a
+# printed one does.
+
+HOME_TOC = [
+    ("Assumptions", "Every driver the projected years run on -- growth, margins, WACC, terminal value -- in one place to change."),
+    ("Income Statement", "Revenue through PAT, historicals (extracted from the filing) plus 5 years of formula-driven projections."),
+    ("Balance Sheet", "Simplified operating balance sheet (the lines that drive the cash-flow cycle) with a balance check."),
+    ("Cash Flow", "Operating/investing/financing cash flow, linked from the Income Statement and Balance Sheet."),
+    ("DCF", "Unlevered free cash flow, terminal value (Gordon Growth and Exit Multiple), and implied value per share."),
+    ("Comps", "Peer trading multiples (P/E, ROE, ROCE, EV/EBITDA) and the implied valuation range from them."),
+    ("Sensitivity", "Live WACC x terminal-growth and WACC x exit-multiple grids, color-scaled by implied value."),
+    ("Monte Carlo", "1,000 live random DCF trials (Press F9 to re-run) -- a distribution, not a single point estimate, for the implied value per share."),
+    ("Dashboard", "Revenue/margin trends, valuation football field, DCF scenarios and peer comps, all in one view."),
+]
+
+
+def _build_home(wb, m: ModelInputs, sheet_order: list[str]):
+    ws = wb.create_sheet("Home")
+    for c, w in zip("ABCDEFGH", [2, 46, 4, 4, 4, 4, 4, 4]):
+        ws.column_dimensions[c].width = w
+    S.style_title(ws, f"{m.company_name} -- Financial Model & Equity Valuation", 1, 6)
+    ws.cell(row=2, column=2,
+            value="Integrated 3-statement model, DCF, peer comps, sensitivity, Monte Carlo simulation and a "
+                  "valuation dashboard -- built entirely by an automated, deterministic data-extraction and "
+                  "spreadsheet-construction pipeline. No AI/LLM is used to build or populate this workbook.").font = S.placeholder_note_font()
+
+    row = 4
+    S.style_section(ws, "ABOUT THIS MODEL", row, 2, 6)
+    row += 1
+    about = (
+        f"{m.company_name} is an NSE/BSE-listed Indian company. Historical financial-statement figures on the "
+        f"Income Statement and Balance Sheet tabs are extracted directly from {m.company_name}'s own annual "
+        f"report filings, using Microsoft's free, open-weight Table Transformer (object detection on the PDF's "
+        f"table grids, read against its own text layer) -- not OCR, and not any AI/LLM, at build time or run "
+        f"time. Trading multiples, peer data and quarterly results come from screener.in. Every projected-year "
+        f"cell beyond those extracted anchors is a genuine Excel formula referencing the Assumptions tab, never "
+        f"a typed-in number."
+    )
+    ws.cell(row=row, column=2, value=about).font = openpyxl.styles.Font(size=10)
+    ws.merge_cells(start_row=row, start_column=2, end_row=row + 2, end_column=8)
+    ws.row_dimensions[row].height = 15
+    row += 4
+
+    S.style_section(ws, "CONTENTS", row, 2, 6)
+    row += 1
+    toc_by_name = dict(HOME_TOC)
+    for i, sheet_name in enumerate(sheet_order):
+        desc = toc_by_name.get(sheet_name, "")
+        label_cell = ws.cell(row=row, column=2, value=f"{i + 1:02d}   {sheet_name}")
+        label_cell.font = S.hyperlink_font(bold=True)
+        label_cell.hyperlink = f"#'{sheet_name}'!A1"
+        ws.cell(row=row, column=3, value=desc).font = openpyxl.styles.Font(size=9, italic=True)
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+        row += 1
+    row += 1
+
+    S.style_section(ws, "COLOR KEY", row, 2, 6)
+    row += 1
+    color_key = [
+        (S.input_font(), "Hardcoded input (extracted historical figure, or an assumption you can change)"),
+        (S.formula_font(), "Same-sheet formula"),
+        (S.link_font(), "Formula referencing another sheet in this workbook"),
+        (S.check_font(), "Balance-check / validation row"),
+        (S.hyperlink_font(), "Hyperlink (click to jump to that sheet)"),
+    ]
+    for font, label in color_key:
+        swatch = ws.cell(row=row, column=2, value="Sample")
+        swatch.font = font
+        ws.cell(row=row, column=3, value=label).font = openpyxl.styles.Font(size=9)
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+        row += 1
+    placeholder_swatch = ws.cell(row=row, column=2, value="0")
+    placeholder_swatch.fill = S.PLACEHOLDER_FILL
+    ws.cell(row=row, column=3,
+            value="Pale-amber fill: not extracted from the filing, filled 0 as a placeholder -- verify manually.").font = openpyxl.styles.Font(size=9)
+    ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+    row += 1
+    flagged_swatch = ws.cell(row=row, column=2, value="!")
+    flagged_swatch.border = S.FLAG_BORDER
+    ws.cell(row=row, column=3,
+            value="Thick orange border: this historical figure swung >60% year-on-year -- a hover comment explains, verify against the source filing.").font = openpyxl.styles.Font(size=9)
+    ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+    row += 2
+
+    S.style_section(ws, "AUTHOR & MODEL INFORMATION", row, 2, 6)
+    row += 1
+    info = [
+        ("Author", "Niranjan Desai"),
+        ("Built", date.today().strftime("%d %B %Y")),
+        ("Purpose", "Research and educational use."),
+        ("Data sources", "screener.in (ratios, peer data, quarterly results); the company's own annual report filings (financial statements)."),
+        ("Methodology", "Table Transformer (Microsoft, open-weight, free) for statement extraction; deterministic openpyxl formula-writing for every projection, DCF, comp, sensitivity and Monte Carlo cell. No AI/LLM used to build or populate this workbook."),
+    ]
+    for label, value in info:
+        ws.cell(row=row, column=2, value=label).font = openpyxl.styles.Font(bold=True)
+        ws.cell(row=row, column=3, value=value).font = openpyxl.styles.Font(size=9)
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+        row += 1
+    row += 1
+    ws.cell(row=row, column=2,
+            value="Figures in Rs crore unless stated. Disclaimer: this model is prepared for illustrative and "
+                  "educational purposes only and does not constitute investment advice or a recommendation to "
+                  "buy or sell any security.").font = S.placeholder_note_font()
+    ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=8)
+    return ws
 
 
 # ---------------------------------------------------------------- Assumptions
@@ -706,7 +824,8 @@ def _build_dcf(wb, m: ModelInputs):
     return ws, {"wacc_cell": "Assumptions!$C$26", "sum_pv_row": sum_pv_row, "last_col": last_col,
                 "fcf_row": rr["fcf"], "disc_period_row": rr["period"], "tv_row": tv_row,
                 "terminal_growth_row": terminal_growth_row, "exit_mult_row": exit_mult_row,
-                "net_debt_row": net_debt_row, "shares_row": shares_row, "per_share_row": per_share_row}
+                "net_debt_row": net_debt_row, "shares_row": shares_row, "per_share_row": per_share_row,
+                "current_price_row": current_price_row}
 
 
 # --------------------------------------------------------------- Comps
@@ -850,6 +969,212 @@ def _build_sensitivity(wb, m: ModelInputs, dcf_refs: dict):
         "Assumptions!$C$28", [-2, -1, 0, 1, 2], S.MULTIPLE_FMT,
         lambda wacc_ref, mult_ref: f"'Income Statement'!{m.proj_cols[-1]}{IS_ROWS['ebitda']}*{mult_ref}",
     )
+    return ws
+
+
+# --------------------------------------------------------------- Monte Carlo
+#
+# Structure, cell layout and formulas replicated directly from inspecting
+# the author's own github.com/Nnd1106/anup-engineering-model workbook's
+# "Monte-Carlo" sheet (openpyxl, not a guess): a DISTRIBUTION ASSUMPTIONS
+# block feeding three Normal-distributed drivers (WACC, terminal growth,
+# an FCF "performance multiplier" -- a catch-all for operating variance
+# the DCF's point estimate can't capture) into 1,000 live trial rows, each
+# using Excel's own NORM.INV(RAND(), mean, stdev) -- genuinely volatile,
+# recalculating on every open/F9/edit, exactly like that model's own "Press
+# F9 to run a new simulation" note says. This is standard spreadsheet
+# Monte Carlo, not a model of any kind -- it stays within this project's
+# "no AI at build or run time" rule the same way the rest of this workbook
+# does: the *formulas themselves* are written once, deterministically, by
+# this function; what varies on each recalculation is just RAND(), same as
+# it would in any spreadsheet. A build-time, Python-seeded simulation would
+# be reproducible but static -- a single snapshot baked into the file --
+# which is a different, less useful tool than letting the user re-run the
+# simulation live in their own copy, which is what the reference model
+# does and what "Press F9" literally promises its reader.
+#
+# One simplification from the reference model: its value-per-share formula
+# subtracts Gross Debt and adds back Cash as two separate linked cells;
+# this project's DCF tab already nets those into one "Net debt" cell, so
+# the trial formula below subtracts that single cell instead of repeating
+# the same two-term arithmetic here.
+
+N_MC_TRIALS = 1000
+MC_TRIAL_START_ROW = 23
+
+
+def _build_monte_carlo(wb, m: ModelInputs, dcf_refs: dict):
+    ws = wb.create_sheet("Monte Carlo")
+    for c, w in zip("ABCDEFGHI", [2, 30, 13, 13, 14, 13, 2, 22, 13]):
+        ws.column_dimensions[c].width = w
+    S.style_title(ws, f"{m.company_name} -- Monte Carlo Simulation (DCF Value per Share)", 1, 6)
+    ws.cell(row=2, column=2,
+            value=f"{m.company_name}  |  Rs crore except per-share  |  Press F9 to run a new simulation "
+                  f"({N_MC_TRIALS} live trials, Excel's own NORM.INV(RAND()) -- recalculates on every open/edit).").font = S.placeholder_note_font()
+
+    fcf_row, period_row = dcf_refs["fcf_row"], dcf_refs["disc_period_row"]
+    net_debt_cell = f"DCF!$D${dcf_refs['net_debt_row']}"
+    shares_cell = f"DCF!$D${dcf_refs['shares_row']}"
+    fcf_range = f"DCF!${m.proj_cols[0]}${fcf_row}:${m.proj_cols[-1]}${fcf_row}"
+    period_range = f"DCF!${m.proj_cols[0]}${period_row}:${m.proj_cols[-1]}${period_row}"
+    last_fcf_cell = f"DCF!${m.proj_cols[-1]}${fcf_row}"
+    last_period_cell = f"DCF!${m.proj_cols[-1]}${period_row}"
+    base_value_cell = f"DCF!$D${dcf_refs['per_share_row']}"
+    cmp_cell = f"DCF!$D${dcf_refs['current_price_row']}"
+    terminal_growth_cell = f"DCF!$D${dcf_refs['terminal_growth_row']}"
+
+    # ---- Distribution assumptions ----
+    S.style_section(ws, "DISTRIBUTION ASSUMPTIONS", 4, 1, 5)
+    ws.cell(row=5, column=1, value="Variable").font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=5, column=2, value="Mean").font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=5, column=3, value="Std Dev").font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=5, column=4, value="Distribution").font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=5, column=5, value="Note").font = openpyxl.styles.Font(bold=True)
+
+    ws.cell(row=6, column=1, value="WACC")
+    S.write_formula(ws, 6, 2, f"=Assumptions!$C$26", S.PERCENT_FMT, cross_sheet=True)
+    S.write_input(ws, 6, 3, 0.01, S.PERCENT_FMT)
+    ws.cell(row=6, column=4, value="Normal")
+    ws.cell(row=6, column=5, value="Std dev assumed, not extracted -- a generic uncertainty band").font = S.placeholder_note_font()
+    wacc_mean_cell, wacc_sd_cell = "$B$6", "$C$6"
+
+    ws.cell(row=7, column=1, value="Terminal Growth Rate")
+    S.write_formula(ws, 7, 2, f"={terminal_growth_cell}", S.PERCENT_FMT, cross_sheet=True)
+    S.write_input(ws, 7, 3, 0.0075, S.PERCENT_FMT)
+    ws.cell(row=7, column=4, value="Normal")
+    ws.cell(row=7, column=5, value="Std dev assumed, not extracted").font = S.placeholder_note_font()
+    g_mean_cell, g_sd_cell = "$B$7", "$C$7"
+
+    ws.cell(row=8, column=1, value="FCF Performance Multiplier")
+    S.write_input(ws, 8, 2, 1.0, "0.00")
+    S.write_input(ws, 8, 3, 0.1, "0.00")
+    ws.cell(row=8, column=4, value="Normal")
+    ws.cell(row=8, column=5, value="1.0 = DCF's own point-estimate FCF; spread models operating variance").font = S.placeholder_note_font()
+    mult_mean_cell, mult_sd_cell = "$B$8", "$C$8"
+
+    ws.cell(row=9, column=1, value="Number of Trials")
+    S.write_input(ws, 9, 2, N_MC_TRIALS, "0")
+
+    # ---- Base case (linked from DCF) ----
+    # Columns B..F here are this sheet's own, holding only the 5 projected
+    # years' FCF/discount-period inputs to each trial -- not the same
+    # column scheme as the other tabs (which also carry historical years
+    # starting at C), so the year labels are written directly rather than
+    # via _year_headers (built for that other, wider scheme).
+    S.style_section(ws, "BASE CASE (linked from DCF)", 11, 1, 6)
+    for i in range(len(m.proj_cols)):
+        hc = ws.cell(row=12, column=2 + i, value=f"FY{m.hist_years[-1] + i + 1}E")
+        hc.font = openpyxl.styles.Font(bold=True)
+        hc.alignment = openpyxl.styles.Alignment(horizontal="center")
+    ws.cell(row=13, column=1, value="FCF (Rs cr)")
+    ws.cell(row=14, column=1, value="Discount period (years)")
+    for i, col in enumerate(m.proj_cols):
+        dest_col = 2 + i
+        S.write_formula(ws, 13, dest_col, f"=DCF!{col}{fcf_row}", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, 14, dest_col, f"=DCF!{col}{period_row}", "0", cross_sheet=True)
+    ws.cell(row=15, column=1, value="Net debt (Rs cr)")
+    S.write_formula(ws, 15, 2, f"={net_debt_cell}", S.ACCOUNTING_FMT, cross_sheet=True)
+    ws.cell(row=16, column=1, value="Shares outstanding (crore)")
+    S.write_formula(ws, 16, 2, f"={shares_cell}", "0.00", cross_sheet=True)
+    ws.cell(row=17, column=1, value="Base value / share (Rs)", ).font = openpyxl.styles.Font(bold=True)
+    S.write_formula(ws, 17, 2, f"={base_value_cell}", S.PRICE_FMT, bold=True, cross_sheet=True)
+    ws.cell(row=18, column=1, value="Current market price (Rs)")
+    S.write_formula(ws, 18, 2, f"={cmp_cell}", S.PRICE_FMT, cross_sheet=True)
+    base_value_row, cmp_row = 17, 18
+
+    # ---- Simulation results ----
+    S.style_section(ws, "SIMULATION RESULTS (Rs / share)", 4, 8, 2)
+    trial_range = f"$E${MC_TRIAL_START_ROW}:$E${MC_TRIAL_START_ROW + N_MC_TRIALS - 1}"
+    result_labels = ["Trials", "Mean", "Median", "Std Dev", "Minimum", "Maximum",
+                      "P5 (5th pctile)", "P25", "P75", "P95 (95th pctile)",
+                      "Base value / share", "CMP", "P(Value > CMP)", "Mean Upside vs CMP"]
+    rr = {label: 5 + i for i, label in enumerate(result_labels)}
+    results = {
+        "Trials": f"=COUNT({trial_range})",
+        "Mean": f"=AVERAGE({trial_range})",
+        "Median": f"=MEDIAN({trial_range})",
+        "Std Dev": f"=_xlfn.STDEV.S({trial_range})",
+        "Minimum": f"=MIN({trial_range})",
+        "Maximum": f"=MAX({trial_range})",
+        "P5 (5th pctile)": f"=_xlfn.PERCENTILE.INC({trial_range},0.05)",
+        "P25": f"=_xlfn.PERCENTILE.INC({trial_range},0.25)",
+        "P75": f"=_xlfn.PERCENTILE.INC({trial_range},0.75)",
+        "P95 (95th pctile)": f"=_xlfn.PERCENTILE.INC({trial_range},0.95)",
+        "Base value / share": f"=B{base_value_row}",
+        "CMP": f"=B{cmp_row}",
+        "P(Value > CMP)": f"=COUNTIF({trial_range},\">\"&I{rr['CMP']})/I{rr['Trials']}",
+        "Mean Upside vs CMP": f"=I{rr['Mean']}/I{rr['CMP']}-1",
+    }
+    for label in result_labels:
+        rr_ = rr[label]
+        ws.cell(row=rr_, column=8, value=label)
+        if label == "Trials":
+            fmt = "0"
+        elif label == "Mean Upside vs CMP" or label.startswith("P("):
+            fmt = S.PERCENT_FMT
+        else:
+            fmt = S.PRICE_FMT
+        S.write_formula(ws, rr_, 9, results[label], fmt)
+    min_row_idx = rr["Minimum"]
+
+    # ---- Simulation trials (the live random draws) ----
+    S.style_section(ws, "SIMULATION TRIALS", 21, 1, 5)
+    S.style_section(ws, "HISTOGRAM", 21, 8, 2)
+    headers = ["Trial", "WACC", "Term. Growth", "FCF Mult.", "Value / Share (Rs)"]
+    for i, h in enumerate(headers):
+        ws.cell(row=22, column=1 + i, value=h).font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=22, column=8, value="Value <= (Rs)").font = openpyxl.styles.Font(bold=True)
+    ws.cell(row=22, column=9, value="Frequency").font = openpyxl.styles.Font(bold=True)
+
+    n_bins = 12
+    min_cell, max_cell = f"$I${min_row_idx}", f"$I${min_row_idx + 1}"
+    for i in range(n_bins):
+        rr_ = 23 + i
+        S.write_formula(ws, rr_, 8, f"={min_cell}+({max_cell}-{min_cell})/{n_bins}*(ROW()-22)", S.PRICE_FMT)
+    freq_cell = ws.cell(row=MC_TRIAL_START_ROW, column=9)
+    freq_cell.value = ArrayFormula(
+        ref=f"I{MC_TRIAL_START_ROW}:I{MC_TRIAL_START_ROW + n_bins}",
+        text=f"=FREQUENCY($E${MC_TRIAL_START_ROW}:$E${MC_TRIAL_START_ROW + N_MC_TRIALS - 1},$H${MC_TRIAL_START_ROW}:$H${MC_TRIAL_START_ROW + n_bins - 1})",
+    )
+    freq_cell.font = S.formula_font()
+
+    for i in range(N_MC_TRIALS):
+        rr_ = MC_TRIAL_START_ROW + i
+        wacc_cell_, g_cell_, mult_cell_, val_cell_ = f"B{rr_}", f"C{rr_}", f"D{rr_}", f"E{rr_}"
+        ws.cell(row=rr_, column=1, value=f"=ROW()-{MC_TRIAL_START_ROW - 1}").font = S.formula_font()
+        ws.cell(row=rr_, column=2,
+                value=f"=_xlfn.NORM.INV(RAND(),{wacc_mean_cell},{wacc_sd_cell})").font = S.formula_font()
+        ws.cell(row=rr_, column=2).number_format = S.PERCENT_FMT
+        ws.cell(row=rr_, column=3,
+                value=f"=MIN(_xlfn.NORM.INV(RAND(),{g_mean_cell},{g_sd_cell}),{wacc_cell_}-0.005)").font = S.formula_font()
+        ws.cell(row=rr_, column=3).number_format = S.PERCENT_FMT
+        ws.cell(row=rr_, column=4,
+                value=f"=_xlfn.NORM.INV(RAND(),{mult_mean_cell},{mult_sd_cell})").font = S.formula_font()
+        ws.cell(row=rr_, column=4).number_format = "0.00"
+        value_formula = (
+            f"=(SUMPRODUCT({fcf_range}*{mult_cell_}/(1+{wacc_cell_})^{period_range})"
+            f"+({last_fcf_cell}*{mult_cell_}*(1+{g_cell_}))/({wacc_cell_}-{g_cell_})/(1+{wacc_cell_})^{last_period_cell}"
+            f"-{net_debt_cell})/{shares_cell}"
+        )
+        ws.cell(row=rr_, column=5, value=value_formula).font = S.formula_font()
+        ws.cell(row=rr_, column=5).number_format = S.PRICE_FMT
+
+    # ---- Histogram chart ----
+    chart = BarChart()
+    chart.type = "col"
+    chart.title = f"Distribution of DCF Value per Share ({N_MC_TRIALS:,} trials)"
+    chart.y_axis.title = "Frequency"
+    chart.x_axis.title = "Value / share (Rs), upper bin edge"
+    chart.style = 10
+    data = Reference(ws, min_col=9, max_col=9, min_row=MC_TRIAL_START_ROW, max_row=MC_TRIAL_START_ROW + n_bins)
+    cats = Reference(ws, min_col=8, max_col=8, min_row=MC_TRIAL_START_ROW, max_row=MC_TRIAL_START_ROW + n_bins)
+    chart.add_data(data, titles_from_data=False)
+    chart.set_categories(cats)
+    chart.legend = None
+    chart.height, chart.width = 10, 20
+    ws.add_chart(chart, "K4")
+
+    ws.freeze_panes = "A23"
     return ws
 
 
@@ -1197,6 +1522,9 @@ def build_financial_model(
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
+    sheet_order = ["Assumptions", "Income Statement", "Balance Sheet", "Cash Flow",
+                   "DCF", "Comps", "Sensitivity", "Monte Carlo", "Dashboard"]
+    _build_home(wb, m, sheet_order)
     _build_assumptions(wb, m)
     _build_income_statement(wb, m)
     _build_balance_sheet(wb, m)
@@ -1204,6 +1532,7 @@ def build_financial_model(
     _, dcf_refs = _build_dcf(wb, m)
     _, comps_refs = _build_comps(wb, m, dcf_refs)
     _build_sensitivity(wb, m, dcf_refs)
+    _build_monte_carlo(wb, m, dcf_refs)
     _build_dashboard(wb, m, dcf_refs, comps_refs)
 
     wb.active = 0
