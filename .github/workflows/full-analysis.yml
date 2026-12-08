@@ -91,6 +91,17 @@ jobs:
             --num-peers "${{ inputs.num_peers }}" \
             --out-dir output
 
+      - name: Verify model workbook has no formula errors
+        if: inputs.mode == 'model'
+        run: |
+          shopt -s nullglob
+          xlsx_files=(output/*.xlsx)
+          if [ ${#xlsx_files[@]} -eq 0 ]; then
+            echo "::warning::model mode produced no .xlsx to verify"
+          else
+            python -m src.verify_workbook "${xlsx_files[0]}"
+          fi
+
       - name: Upload results as artifact
         if: always()
         uses: actions/upload-artifact@v4

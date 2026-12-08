@@ -640,7 +640,17 @@ def _build_balance_sheet(wb, m: ModelInputs):
 
 def _build_cash_flow(wb, m: ModelInputs):
     ws = wb.create_sheet("Cash Flow")
-    for c, w in zip("AB" + "".join(m.all_cols) + "J", [2, 32] + [14] * len(m.all_cols) + [55]):
+    # Notes on this sheet go one column past the LAST actual data column
+    # (which can be anywhere from G to M depending on how many historical
+    # years were extracted -- see _compute_cols), never a fixed column
+    # letter: a hardcoded column J note collided with a live projected-year
+    # value (capex/dividends/debt) for any company with 3+ historical
+    # years, silently replacing a number with a string and breaking every
+    # downstream formula that reads it (the same bug class fixed on the
+    # Assumptions tab).
+    note_col_idx = openpyxl.utils.column_index_from_string(m.all_cols[-1]) + 1
+    note_col = get_column_letter(note_col_idx)
+    for c, w in zip("AB" + "".join(m.all_cols) + note_col, [2, 32] + [14] * len(m.all_cols) + [55]):
         ws.column_dimensions[c].width = w
     r = CF_ROWS
     S.style_title(ws, f"{m.company_name} -- Cash Flow Statement (Rs crore)", 1, 9)
@@ -682,11 +692,11 @@ def _build_cash_flow(wb, m: ModelInputs):
         S.write_formula(ws, r["cfo"], cidx, f"={col}{r['pat']}+{col}{r['da']}+{col}{r['delta_recv']}+{col}{r['delta_payables']}+{col}{r['delta_inventory']}", S.ACCOUNTING_FMT, bold=True)
         S.write_input(ws, r["capex"], cidx, 0, S.ACCOUNTING_FMT)
         if i == 1:
-            ws.cell(row=r["capex"], column=10, value="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)").font = S.placeholder_note_font()
+            ws.cell(row=r["capex"], column=note_col_idx, value="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)").font = S.placeholder_note_font()
         S.write_formula(ws, r["cfi"], cidx, f"=-{col}{r['capex']}", S.ACCOUNTING_FMT, bold=True)
         S.write_input(ws, r["dividends_paid"], cidx, 0, S.ACCOUNTING_FMT)
         if i == 1:
-            ws.cell(row=r["dividends_paid"], column=10, value="placeholder -- actual historical dividend outflow not extracted").font = S.placeholder_note_font()
+            ws.cell(row=r["dividends_paid"], column=note_col_idx, value="placeholder -- actual historical dividend outflow not extracted").font = S.placeholder_note_font()
         S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
         S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
@@ -707,7 +717,7 @@ def _build_cash_flow(wb, m: ModelInputs):
         S.write_formula(ws, r["dividends_paid"], cidx, f"='Income Statement'!{col}{IS_ROWS['dividends']}", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
         if i == 0:
-            ws.cell(row=r["debt_raised"], column=10,
+            ws.cell(row=r["debt_raised"], column=note_col_idx,
                     value="assumed flat for the historical baseline year and held flat across all projected years "
                     "(simplification -- no issuance/repayment schedule)").font = S.placeholder_note_font()
         S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
