@@ -79,7 +79,21 @@ class ExtractedTable:
 # in auditor's-report prose ("...comprise the balance sheet as at...", which
 # also happens to be followed by "as at", so we additionally require the
 # heading phrase to start at the beginning of a line).
-HEADING_FOLLOWUP = r"\s*\n?\s*(as at|for the year ended)"
+#
+# Two real-world layout variations this must tolerate (found via Anup
+# Engineering's annual report, which the original version below missed
+# entirely -- it labels every statement "Standalone X"/"Consolidated X",
+# and its page-top running header ("as at ..." / "for the year ended ...")
+# is extracted BEFORE the title line, not after it):
+#   1. An optional "Standalone"/"Consolidated" qualifier before the
+#      statement name.
+#   2. The "as at"/"for the year ended" period phrase landing just before
+#      the heading (running header) as well as just after it (immediate
+#      sub-title) -- checked via a window on both sides rather than a
+#      strict "must follow" regex.
+STATEMENT_QUALIFIER = r"(?:standalone\s+|consolidated\s+)?"
+FOLLOWUP_WORDS = ("as at", "for the year ended")
+FOLLOWUP_WINDOW_CHARS = 60
 
 
 def find_statement_headings(text: str) -> list[tuple[int, str]]:
@@ -91,8 +105,10 @@ def find_statement_headings(text: str) -> list[tuple[int, str]]:
     hits = []
     for stmt_type, patterns in STATEMENT_HEADERS.items():
         for p in patterns:
-            for m in re.finditer(r"(?:^|\n)\s*" + p + HEADING_FOLLOWUP, lower):
-                hits.append((m.start(), stmt_type))
+            for m in re.finditer(r"(?:^|\n)\s*" + STATEMENT_QUALIFIER + p, lower, re.MULTILINE):
+                window = lower[max(0, m.start() - FOLLOWUP_WINDOW_CHARS):m.end() + FOLLOWUP_WINDOW_CHARS]
+                if any(w in window for w in FOLLOWUP_WORDS):
+                    hits.append((m.start(), stmt_type))
     hits.sort(key=lambda h: h[0])
     return hits
 
