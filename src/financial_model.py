@@ -100,18 +100,27 @@ def hv(financials: dict, statement: str, key: str, which: str) -> float | None:
     return pair[0] if which == "cur" else pair[1]
 
 
-def _write_hist_input(ws, row, col_letter, value, note_col=None):
+# Generic "verify against source" threshold for a historical line item's
+# year-on-year swing -- not tuned to any one company or line item. Applies
+# uniformly across every extracted Income Statement / Balance Sheet figure.
+HIST_JUMP_THRESHOLD = 0.6
+
+
+def _write_hist_input(ws, row, col_letter, value, prev_value=None, prev_year=None, cur_year=None, note_col=None):
+    cell = ws[f"{col_letter}{row}"]
     if value is None:
-        cell = ws[f"{col_letter}{row}"]
         cell.value = 0
         cell.font = S.input_font()
         cell.fill = S.PLACEHOLDER_FILL
         cell.number_format = S.ACCOUNTING_FMT
-    else:
-        cell = ws[f"{col_letter}{row}"]
-        cell.value = value
-        cell.font = S.input_font()
-        cell.number_format = S.ACCOUNTING_FMT
+        return cell
+    cell.value = value
+    cell.font = S.input_font()
+    cell.number_format = S.ACCOUNTING_FMT
+    if prev_value not in (None, 0) and prev_year is not None and cur_year is not None:
+        pct = (value - prev_value) / abs(prev_value)
+        if abs(pct) >= HIST_JUMP_THRESHOLD:
+            S.flag_large_change(cell, pct, prev_value, value, prev_year, cur_year)
     return cell
 
 
@@ -350,6 +359,8 @@ def _build_income_statement(wb, m: ModelInputs):
         ws.column_dimensions[c].width = w
     r = IS_ROWS
     S.style_title(ws, f"{m.company_name} -- Income Statement (Rs crore)", 1, 9)
+    ws.cell(row=2, column=2, value="Pale-amber historical cells: not extracted from the source filing, filled 0 as a placeholder. "
+            "A thick orange border + hover comment: that figure swung >60% year-on-year -- verify against the source filing.").font = S.placeholder_note_font()
     S.style_section(ws, "INCOME STATEMENT", 4, 2, 8)
     _year_headers(ws, 5, m)
 
@@ -368,12 +379,20 @@ def _build_income_statement(wb, m: ModelInputs):
 
     for i, col in enumerate(m.hist_cols):
         yr = m.hist_years[i]
-        _write_hist_input(ws, r["revenue"], col, sv("revenue", yr))
-        _write_hist_input(ws, r["da"], col, sv("depreciation", yr))
-        _write_hist_input(ws, r["interest"], col, sv("finance_costs", yr))
-        _write_hist_input(ws, r["pbt"], col, sv("pbt", yr))
-        _write_hist_input(ws, r["tax"], col, sv("tax_expense", yr))
-        _write_hist_input(ws, r["pat"], col, sv("pat", yr))
+        prev_yr = m.hist_years[i - 1] if i > 0 else None
+
+        def whv(row, key):
+            val = sv(key, yr)
+            prev_val = sv(key, prev_yr) if prev_yr is not None else None
+            _write_hist_input(ws, row, col, val, prev_value=prev_val, prev_year=prev_yr, cur_year=yr)
+            return val
+
+        whv(r["revenue"], "revenue")
+        whv(r["da"], "depreciation")
+        whv(r["interest"], "finance_costs")
+        whv(r["pbt"], "pbt")
+        whv(r["tax"], "tax_expense")
+        whv(r["pat"], "pat")
         cidx = ws[f"{col}1"].column
         S.write_formula(ws, r["ebitda"], cidx, f"={col}{r['pbt']}+{col}{r['interest']}+{col}{r['da']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["ebit"], cidx, f"={col}{r['ebitda']}-{col}{r['da']}", S.ACCOUNTING_FMT)
@@ -410,6 +429,8 @@ def _build_balance_sheet(wb, m: ModelInputs):
     r = BS_ROWS
     S.style_title(ws, f"{m.company_name} -- Balance Sheet (Rs crore, simplified)", 1, 9)
     ws.cell(row=2, column=2, value="Simplified operating balance sheet: carries only the lines that drive the cash-flow cycle. 'Other assets' absorbs Investments/Intangibles/other non-current & current assets not individually modeled -- it will NOT tie to the company's full reported Total Assets.").font = S.placeholder_note_font()
+    ws.cell(row=3, column=2, value="Pale-amber historical cells: not extracted from the source filing, filled 0 as a placeholder. "
+            "A thick orange border + hover comment: that figure swung >60% year-on-year -- verify against the source filing.").font = S.placeholder_note_font()
     S.style_section(ws, "ASSETS", 4, 2, 8)
     _year_headers(ws, 5, m)
 
@@ -436,14 +457,22 @@ def _build_balance_sheet(wb, m: ModelInputs):
 
     for i, col in enumerate(m.hist_cols):
         yr = m.hist_years[i]
-        _write_hist_input(ws, r["ppe"], col, sv("ppe", yr))
-        _write_hist_input(ws, r["cash"], col, sv("cash", yr))
-        _write_hist_input(ws, r["trade_receivables"], col, sv("trade_receivables", yr))
-        _write_hist_input(ws, r["inventories"], col, sv("inventories", yr))
-        _write_hist_input(ws, r["equity_share_capital"], col, sv("equity_share_capital", yr))
-        _write_hist_input(ws, r["other_equity"], col, sv("other_equity", yr))
-        _write_hist_input(ws, r["borrowings"], col, sv("borrowings", yr))
-        _write_hist_input(ws, r["trade_payables"], col, sv("trade_payables_outstanding", yr))
+        prev_yr = m.hist_years[i - 1] if i > 0 else None
+
+        def whv(row, key):
+            val = sv(key, yr)
+            prev_val = sv(key, prev_yr) if prev_yr is not None else None
+            _write_hist_input(ws, row, col, val, prev_value=prev_val, prev_year=prev_yr, cur_year=yr)
+            return val
+
+        whv(r["ppe"], "ppe")
+        whv(r["cash"], "cash")
+        whv(r["trade_receivables"], "trade_receivables")
+        whv(r["inventories"], "inventories")
+        whv(r["equity_share_capital"], "equity_share_capital")
+        whv(r["other_equity"], "other_equity")
+        whv(r["borrowings"], "borrowings")
+        whv(r["trade_payables"], "trade_payables_outstanding")
         S.write_formula(ws, r["other_assets_plug"], ws[f"{col}1"].column,
                          f"={col}{r['total_equity_and_liabilities']}-({col}{r['ppe']}+{col}{r['cash']}+{col}{r['trade_receivables']}+{col}{r['inventories']})",
                          S.ACCOUNTING_FMT)

@@ -16,6 +16,7 @@ overridden if the author would rather match their existing model exactly
 """
 from __future__ import annotations
 
+from openpyxl.comments import Comment
 from openpyxl.formatting.rule import ColorScaleRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -39,6 +40,9 @@ PREPARED_BY_COLOR = "808080"
 HISTORICAL_FILL = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
 PROJECTED_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
 PLACEHOLDER_FILL = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")  # pale amber
+FLAG_COLOR = "ED7D31"  # orange -- marks a historical figure with a large YoY swing, verify against source
+FLAG_BORDER = Border(bottom=Side(style="thick", color=FLAG_COLOR), top=Side(style="thick", color=FLAG_COLOR),
+                      left=Side(style="thick", color=FLAG_COLOR), right=Side(style="thick", color=FLAG_COLOR))
 
 ACCOUNTING_FMT = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
 PERCENT_FMT = '0.0%'
@@ -121,6 +125,28 @@ def write_label(ws, row: int, col: int, text: str, bold: bool = False, indent: i
     if indent:
         cell.alignment = Alignment(indent=indent)
     return cell
+
+
+def flag_large_change(cell, pct_change: float, prev_value: float, cur_value: float, prev_year: int, cur_year: int):
+    """Generic 'verify against source' signal, not tied to any one company or
+    line item: attached to a historical (extracted, not projected) cell
+    whenever it swings by more than the caller's threshold year-on-year.
+    A thick orange border plus a hover comment -- visible at a glance on the
+    cell itself, with the explanation one hover away -- flags the row
+    without disturbing the normal blue-input styling or number format.
+    A swing this large is sometimes a genuine business event, sometimes a
+    PDF-table-extraction misread (e.g. a note reference picked up as a
+    value); either way it is worth checking against the source filing
+    before relying on it."""
+    direction = "up" if pct_change > 0 else "down"
+    cell.comment = Comment(
+        f"Flagged: {direction} {pct_change:+.0%} year-on-year "
+        f"(FY{prev_year}: {prev_value:,.1f} -> FY{cur_year}: {cur_value:,.1f}). "
+        f"A swing this large can be a genuine business change or a PDF-extraction "
+        f"misread -- verify against the source annual report before relying on it.",
+        "Equity Research Copilot",
+    )
+    cell.border = FLAG_BORDER
 
 
 def sensitivity_heatmap_rule() -> ColorScaleRule:
