@@ -258,15 +258,24 @@ def _build_home(wb, m: ModelInputs, sheet_order: list[str]):
 def _build_assumptions(wb, m: ModelInputs):
     ws = wb.create_sheet("Assumptions")
     n_proj = len(m.proj_cols)
-    # Columns C-I are the 7 data columns (2 historical + 5 projected, same
-    # as every other sheet) -- any per-row note MUST go in column J (10) or
-    # later, never in C-I: column I is the live Y5 assumption cell, and
-    # writing a text note into it (an earlier bug here) silently replaced a
-    # number with a string, breaking every downstream formula that reads
-    # that Y5 assumption (confirmed via a real GitHub Actions run producing
-    # #VALUE!-propagating cells).
-    for c, w in zip("ABCDEFGHIJ", [2, 38, 12, 12, 12, 12, 12, 12, 12, 55]):
-        ws.column_dimensions[c].width = w
+    # The projected columns (where this sheet's Y1..Y5 driver values live)
+    # start right after however many historical columns were found -- as
+    # few as 1 (column D) or as many as 6 (column I), per _compute_cols --
+    # so a per-row note MUST go one column past the LAST projected column,
+    # never at a fixed column letter: a hardcoded column J note collided
+    # with the live Y2 value whenever more than 2 historical years were
+    # extracted (e.g. Tata Steel's 6), silently replacing a number with a
+    # string and breaking every downstream formula that reads that Y2
+    # assumption (confirmed via a real GitHub Actions run producing
+    # #VALUE!-propagating cells across Income Statement/Balance Sheet/Cash
+    # Flow/DCF/Dashboard).
+    last_data_col = openpyxl.utils.column_index_from_string(m.proj_cols[-1])
+    note_col = last_data_col + 1
+    ws.column_dimensions["A"].width = 2
+    ws.column_dimensions["B"].width = 38
+    for c in range(3, last_data_col + 1):
+        ws.column_dimensions[get_column_letter(c)].width = 12
+    ws.column_dimensions[get_column_letter(note_col)].width = 55
 
     S.style_title(ws, f"{m.company_name} -- Model Assumptions & Drivers", 1, 8)
     ws.cell(row=2, column=2, value="All inputs below are editable (blue). Values market with a note are generic placeholders -- override before relying on the output.").font = S.placeholder_note_font()
@@ -353,7 +362,7 @@ def _build_assumptions(wb, m: ModelInputs):
         if row == 6 and growth_should_fade:
             row_note = f"{note} | {fade_explainer}" if note else fade_explainer
         if row_note:
-            ws.cell(row=row, column=10, value=row_note).font = S.placeholder_note_font()
+            ws.cell(row=row, column=note_col, value=row_note).font = S.placeholder_note_font()
 
     S.style_section(ws, "WACC & VALUATION INPUTS", 17, 2, 6, fill=S.SECTION_FILL)
     S.write_label(ws, 18, 2, "Risk-free rate %")
