@@ -91,8 +91,13 @@ class ExtractedTable:
 #      the heading (running header) as well as just after it (immediate
 #      sub-title) -- checked via a window on both sides rather than a
 #      strict "must follow" regex.
+#   3. "Year ended ..." with no "for the" prefix (found via TCS's annual
+#      report: its column sub-header reads just "Year ended March 31,
+#      2026", not "for the year ended") -- "year ended" is checked instead
+#      of "for the year ended", which still matches both phrasings since
+#      the longer one contains the shorter one.
 STATEMENT_QUALIFIER = r"(?:standalone\s+|consolidated\s+)?"
-FOLLOWUP_WORDS = ("as at", "for the year ended")
+FOLLOWUP_WORDS = ("as at", "year ended")
 FOLLOWUP_WINDOW_CHARS = 60
 
 

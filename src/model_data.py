@@ -27,7 +27,27 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-NUMBER_RE = re.compile(r"\(?-?[\d,]+\.\d{1,2}\)?")
+# TCS's standalone/consolidated figures are reported as whole crores with
+# no decimal point ("11,032"), unlike TVS Motor/Anup Engineering which
+# always carry 2 decimals -- an earlier version of this pattern required a
+# decimal point, so every row in TCS's real Balance Sheet/P&L tables matched
+# zero numbers and the whole model fell back to placeholders.
+#
+# Matching is deliberately permissive (any bare integer counts, not just
+# comma-grouped or decimal ones): TCS also reports some genuine values under
+# 1,000 with neither a comma nor a decimal (e.g. "finance costs 16 1,227
+# 796" -- 796 is a real prior-year value, not a note reference). The cost of
+# that permissiveness is that a row's leading "note" column number (a bare
+# small integer right after the label, e.g. the "16" above, or "8" in
+# "inventories 8(d) 29 21") also matches -- that's handled in
+# _as_current_prior_pair below by dropping a lone leftover number instead
+# of here.
+#
+# Must start with an actual digit, not just "[\d,]+" -- a run of bare
+# commas with no digit at all (a cell-boundary/merge artifact seen in real
+# extracted rows) matches "[\d,]+" as written, and strip(",") on a
+# comma-only token leaves an empty string that float() then rejects.
+NUMBER_RE = re.compile(r"\(?-?\d[\d,]*(?:\.\d{1,2})?\)?")
 
 
 def _normalize(text: str) -> str:
@@ -66,7 +86,21 @@ PNL_RULES = [
     MetricRule("tax_expense", [r"total tax expense.*continuing", r"total tax expense"]),
     MetricRule("pat", [r"profit for the year attributable to owners",
                         r"profit / \(loss\) for the year \(",
-                        r"profit for the year \("]),
+                        r"profit for the year \(",
+                        # Broad fallback for reports (e.g. TCS) whose total-
+                        # PAT row is plain "Profit for the year 49,454
+                        # 48,797" -- no parenthetical formula reference, no
+                        # "attributable to owners" suffix. Must require a
+                        # number (or parenthetical formula ref, then a
+                        # number) directly after "year", with nothing else
+                        # in between: some reports (e.g. TVS Motor) also
+                        # have "Profit for the year from continuing
+                        # operations (...)" and "...from discontinued
+                        # operations (...)" sub-total rows nearby, and a
+                        # looser pattern here previously matched the
+                        # continuing-operations sub-total instead of the
+                        # true total.
+                        r"profit for the year(?:\s*\([^)]*\))?\s+[\d\-]"]),
 ]
 
 BS_RULES = [
@@ -78,7 +112,7 @@ BS_RULES = [
     MetricRule("trade_receivables", [r"trade receivables"]),
     MetricRule("inventories", [r"^inventories", r"\binventories\b"]),
     MetricRule("borrowings", [r"borrowings"], sum_matches=True),
-    MetricRule("trade_payables_outstanding", [r"outstanding dues"], sum_matches=True),
+    MetricRule("trade_payables_outstanding", [r"outstanding dues", r"^trade payables\b"], sum_matches=True),
 ]
 
 
@@ -90,7 +124,17 @@ def _as_current_prior_pair(nums: list[float]) -> tuple[float, float] | None:
     prior-year values], so split the row's numbers in half and sum each
     half, rather than assuming the first two numbers are the (current,
     prior) pair -- that would silently pair a sub-item's current-year value
-    with a *different* sub-item's prior-year value."""
+    with a *different* sub-item's prior-year value.
+
+    A row can also carry one extra leading number ahead of the real values:
+    the statement's own "Note" column (e.g. "finance costs 16 1,227 796" --
+    "16" is a note reference, not a value). NUMBER_RE matches it too since
+    it can't tell a note reference from a genuine small value by shape
+    alone. When the count is odd, drop that one leftover number -- it is
+    always the first one, since the note reference sits between the label
+    and the real current/prior columns."""
+    if len(nums) % 2 == 1 and len(nums) > 1:
+        nums = nums[1:]
     if len(nums) == 2:
         return nums[0], nums[1]
     if len(nums) >= 4 and len(nums) % 2 == 0:
