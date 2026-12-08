@@ -18,7 +18,7 @@ import re
 import sys
 from pathlib import Path
 
-from .fetch import FetchError, download_pdf, find_annual_reports
+from .fetch import FetchError, download_pdf, find_annual_reports, winlong
 from .model_data import extract_financials
 from .parse import extract_pages
 from .tables import TableExtractor
@@ -80,7 +80,14 @@ def fetch_historical_series(
         else:
             tag = str(latest_yr) if latest_yr else report.label.replace(" ", "_")
             dest = data_dir / f"annual_report_{tag}.pdf"
-        if not dest.exists():
+        # winlong(): a plain dest.exists()/open() can silently fail on
+        # Windows once the full absolute path (data dir + company slug +
+        # filename) crosses the ~260-char MAX_PATH limit -- the same
+        # failure mode download_pdf() itself guards against. A longer
+        # company slug (e.g. "reliance-industries" vs "infosys") is
+        # enough to push an otherwise-fine path over that line, so every
+        # open of this file needs the same guard, not just the write.
+        if not winlong(dest).exists():
             print(f"[historical] fetching {report.label}...", file=sys.stderr)
             try:
                 download_pdf(report.pdf_url, dest)
@@ -88,8 +95,8 @@ def fetch_historical_series(
                 print(f"[historical] WARNING: could not fetch {report.label} ({exc}); skipping", file=sys.stderr)
                 continue
         print(f"[historical] extracting tables from {report.label}...", file=sys.stderr)
-        pages = extract_pages(dest)
-        tables = extractor.extract_all(dest, pages)
+        pages = extract_pages(winlong(dest))
+        tables = extractor.extract_all(winlong(dest), pages)
         financials = extract_financials(tables)
         if i == 0:
             latest_financials = financials

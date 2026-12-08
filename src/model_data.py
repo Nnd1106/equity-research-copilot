@@ -49,9 +49,52 @@ from dataclasses import dataclass
 # comma-only token leaves an empty string that float() then rejects.
 NUMBER_RE = re.compile(r"\(?-?\d[\d,]*(?:\.\d{1,2})?\)?")
 
+# A line covered by more than one footnote ("Depreciation and amortization
+# expenses 2.1, 2.3  2,394  2,619", or "...net 2.17 & 2.21  (285)  (81)",
+# or Infosys's own "2.1, 2.2.2 and 2.3" -- a three-way list mixing a
+# sub-note ("2.2.2", two dots) with a plain "and" separator) leaves an
+# even-but-wrong total count once tokenized -- NUMBER_RE can't tell "2.1"
+# or "2.2.2" the note references apart from genuine values by shape
+# alone, and the single-leftover-number fix below only drops ONE leading
+# number, so extra note references survive and silently get paired or
+# summed into the real figures (seen via Infosys's real filing:
+# depreciation came out as (4.4, 5,013.0), later (4.3, 5,697.0) -- a sum
+# of leftover note-number fragments with real values -- instead of the
+# real (2,394, 2,619) / (2,944, 2,753)). ITC's own filing uses a different
+# multi-note shape for the same thing -- lettered sub-notes with no dot at
+# all ("Revenue From Operations 22A, 22B  81640.11  74238.13"), where
+# NUMBER_RE still matches the bare "22" out of each of "22a"/"22b" (it
+# stops at the letter), again leaving an even-but-wrong 4-number count
+# that the halve-and-sum branch then corrupts (seen as Revenue coming out
+# "44"/"46" -- literally 22+22 / 23+23 -- instead of the real value).
+# Multi-note references are syntactically distinctive regardless of
+# shape -- two or more short note tokens (dotted "N.M"/"N.M.M", or a bare
+# number with a single trailing letter like "22a") joined by a comma,
+# ampersand or "and", right after the label -- so they are stripped from
+# the row text before any number is extracted at all, rather than guessed
+# at afterward from the numbers alone.
+_NOTE_TOKEN = r"\d{1,2}(?:\.\d{1,2}){1,2}|\d{1,2}[a-z]\b"
+MULTI_NOTE_RE = re.compile(rf"\b(?:{_NOTE_TOKEN})(?:\s*(?:,|&|and)\s*(?:{_NOTE_TOKEN}))+\b")
+
+
+# Some filings' PDF text layer renders "fi"/"fl"/"ff" letter pairs as a
+# single ligature glyph (U+FB00-FB04) rather than the two plain ASCII
+# letters -- found via ITC's own filing, whose Statement of Changes in
+# Equity extracts the row label as "Proﬁt for the year", not "Profit
+# for the year". Every metric regex below that contains "profit"
+# ("profit for the year", "profit before tax", ...) silently matches zero
+# rows on a filing like this unless the ligature is expanded back to
+# plain letters first -- a generic PDF-rendering quirk, not specific to
+# one filing (see the matching fix in tables.py for the same root cause
+# at the page-heading level).
+_LIGATURES = {"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"}
+
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text)).strip().lower()
+    text = str(text)
+    for lig, expansion in _LIGATURES.items():
+        text = text.replace(lig, expansion)
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def _row_text(row) -> str:
@@ -59,6 +102,7 @@ def _row_text(row) -> str:
 
 
 def _numbers_in(text: str) -> list[float]:
+    text = MULTI_NOTE_RE.sub(" ", text)
     out = []
     for tok in NUMBER_RE.findall(text):
         neg = tok.startswith("(") and tok.endswith(")")
@@ -78,12 +122,36 @@ class MetricRule:
 PNL_RULES = [
     MetricRule("revenue", [r"revenue from operations"]),
     MetricRule("total_income", [r"total income"]),
-    MetricRule("employee_expense", [r"employee benefits expense"]),
-    MetricRule("finance_costs", [r"finance costs"]),
-    MetricRule("depreciation", [r"depreciation and amortisation expense"]),
+    MetricRule("employee_expense", [r"employee benefits? expenses?"]),
+    # Singular "Finance cost" (Infosys's own wording) vs. plural "Finance
+    # costs" (TVS Motor/Anup) -- both real, both mean the same line.
+    MetricRule("finance_costs", [r"finance costs?"]),
+    # Both US and UK spellings appear across real filings (Infosys:
+    # "amortization expenses" with a z and a trailing s; TVS Motor/Anup:
+    # "amortisation expense", British spelling, no trailing s).
+    MetricRule("depreciation", [r"depreciation and amorti[sz]ation expenses?"]),
     MetricRule("pbt", [r"profit before tax from continuing operations", r"profit before tax\b"],
                exclude=["exceptional items"]),
     MetricRule("tax_expense", [r"total tax expense.*continuing", r"total tax expense"]),
+    # Infosys's own P&L never sums its two tax lines into one "Total tax
+    # expense" row -- it just lists "Current tax" then "Deferred tax" and
+    # jumps straight to "Profit for the year". Kept as separate rules
+    # (summed as a fallback in extract_financials, only when no direct
+    # tax_expense total was found) rather than folded into tax_expense's
+    # own patterns, so a company that DOES report a total is never
+    # double-counted against its own current/deferred sub-lines.
+    # exclude guards against a table-structure-recognition artifact seen via
+    # Infosys's real filing: "Deferred tax" and "Profit for the year" are
+    # two separate, single-line rows in the source PDF that landed in one
+    # detected row band ("deferred tax profit for the year 2.17 (913)
+    # 29,211 (963) 25,568") -- the numbers from the two different lines
+    # interleave column-by-column rather than group by line, which no
+    # generic pairing rule can safely untangle, so this row must be
+    # skipped for BOTH rules rather than guessed at (it otherwise paired
+    # a note's deferred-tax figure with PAT and summed them into a wrong,
+    # but plausible-looking, number for both).
+    MetricRule("current_tax", [r"\bcurrent tax\b"], exclude=["profit for the year"]),
+    MetricRule("deferred_tax", [r"\bdeferred tax\b"], exclude=["profit for the year"]),
     MetricRule("pat", [r"profit for the year attributable to owners",
                         r"profit / \(loss\) for the year \(",
                         r"profit for the year \(",
@@ -100,7 +168,8 @@ PNL_RULES = [
                         # looser pattern here previously matched the
                         # continuing-operations sub-total instead of the
                         # true total.
-                        r"profit for the year(?:\s*\([^)]*\))?\s+[\d\-]"]),
+                        r"profit for the year(?:\s*\([^)]*\))?\s+[\d\-]"],
+               exclude=["deferred tax", "current tax"]),
 ]
 
 BS_RULES = [
@@ -213,6 +282,10 @@ def extract_financials(tables) -> dict[str, dict[str, tuple[float, float] | None
         result[stmt_type] = merged
 
     pnl = result.get("Profit and Loss", {})
+    if pnl.get("tax_expense") is None and pnl.get("current_tax") is not None and pnl.get("deferred_tax") is not None:
+        cur_yr_current, prior_yr_current = pnl["current_tax"]
+        cur_yr_deferred, prior_yr_deferred = pnl["deferred_tax"]
+        pnl["tax_expense"] = (cur_yr_current + cur_yr_deferred, prior_yr_current + prior_yr_deferred)
     if pnl.get("revenue") is None and pnl.get("total_income") is not None:
         # Last-resort proxy: "Total income" = Revenue from operations + Other
         # income, and Other income is typically a small fraction of the

@@ -180,7 +180,7 @@ def find_peers(screener_slug_url: str, limit: int = 3) -> list[dict]:
     return peers
 
 
-def _winlong(p: Path) -> Path:
+def winlong(p: Path) -> Path:
     """Windows' traditional ~260-char MAX_PATH silently fails plain
     open()/mkdir() calls on an absolute path past that length -- easy to
     hit here since this project's data/ can end up several folders deep
@@ -203,14 +203,17 @@ def download_pdf(url: str, dest_path: Path) -> Path:
         raise FetchError(
             f"URL did not return a PDF (Content-Type: {content_type or 'unknown'}): {url}"
         )
-    _winlong(dest_path.parent).mkdir(parents=True, exist_ok=True)
-    long_dest = _winlong(dest_path)
+    winlong(dest_path.parent).mkdir(parents=True, exist_ok=True)
+    long_dest = winlong(dest_path)
     tmp_path = long_dest.with_suffix(long_dest.suffix + ".part")
     with open(tmp_path, "wb") as f:
         for chunk in resp.iter_content(chunk_size=1 << 16):
             f.write(chunk)
     tmp_path.replace(long_dest)
-    size_mb = dest_path.stat().st_size / 1e6
+    # Plain dest_path.stat() on an un-prefixed, over-~260-char path crashes
+    # here exactly like the open() calls above did -- the whole point of
+    # winlong(); this stat must go through it too, not just the write.
+    size_mb = long_dest.stat().st_size / 1e6
     if size_mb < 0.05:
         raise FetchError(f"Downloaded file from {url} is suspiciously small ({size_mb:.3f} MB)")
     return dest_path
