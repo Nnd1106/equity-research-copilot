@@ -27,10 +27,15 @@ EXTERNAL_COLOR = "FF0000"   # red -- external/cross-workbook link (not expected 
 CHECK_COLOR = "C00000"      # dark red -- balance-check / validation rows (matches Anup model's own convention)
 PLACEHOLDER_NOTE_COLOR = "9C5700"  # amber text for "generic placeholder, verify" notes
 
-# Fills
-TITLE_FILL = PatternFill(start_color="1F3864", end_color="1F3864", fill_type="solid")
+# Fills -- TITLE_FILL and STATEMENT_HEADER_FILL match the author's own
+# branding exactly, read directly (openpyxl, not a guess) off the Cover
+# Page of their own Anup Engineering model: #8E1C2F maroon title band,
+# #F3DCE0 pale-pink section header. PREPARED_BY_COLOR matches that same
+# model's muted-gray disclaimer text.
+TITLE_FILL = PatternFill(start_color="8E1C2F", end_color="8E1C2F", fill_type="solid")
 SECTION_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
 STATEMENT_HEADER_FILL = PatternFill(start_color="F3DCE0", end_color="F3DCE0", fill_type="solid")  # Anup's pink header fill
+PREPARED_BY_COLOR = "808080"
 HISTORICAL_FILL = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
 PROJECTED_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
 PLACEHOLDER_FILL = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")  # pale amber
@@ -67,13 +72,21 @@ def placeholder_note_font(italic: bool = True) -> Font:
     return Font(color=PLACEHOLDER_NOTE_COLOR, italic=italic, size=9)
 
 
-def style_title(ws, text: str, row: int, span: int):
+def style_title(ws, text: str, row: int, span: int, author: str = "Niranjan Desai"):
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=span)
     cell = ws.cell(row=row, column=1, value=text)
     cell.font = Font(bold=True, size=14, color="FFFFFF")
     cell.fill = TITLE_FILL
     cell.alignment = Alignment(horizontal="left", vertical="center")
     ws.row_dimensions[row].height = 22
+    # One shared helper, called at the top of every tab -- this byline lands
+    # on every sheet in the workbook without each tab's own build function
+    # having to remember to add it. Placed in the title row itself, just
+    # past the merged title band (not its own row), so it never collides
+    # with the row-2 explanatory notes several tabs already write.
+    byline = ws.cell(row=row, column=span + 2, value=f"Prepared by {author}")
+    byline.font = Font(italic=True, size=8.5, color=PREPARED_BY_COLOR)
+    byline.alignment = Alignment(horizontal="right", vertical="center")
 
 
 def style_section(ws, text: str, row: int, col: int, span: int, fill=STATEMENT_HEADER_FILL):

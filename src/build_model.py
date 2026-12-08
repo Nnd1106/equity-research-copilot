@@ -20,10 +20,9 @@ import re
 import sys
 from pathlib import Path
 
-from .fetch import FetchError, fetch_annual_report, fetch_ratios, find_peers, resolve_company
+from .fetch import FetchError, fetch_quarterly_results, fetch_ratios, find_peers, resolve_company
 from .financial_model import build_financial_model
-from .model_data import extract_financials
-from .parse import extract_pages
+from .historical import fetch_historical_series
 from .tables import TableExtractor
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -63,6 +62,7 @@ def build_model_for_company(
     num_peers: int = 2,
     latest_fy: int | None = None,
     out_dir: Path | str = "output",
+    max_annual_reports: int = 3,
 ) -> Path:
     query = ticker or company
     if not query:
@@ -74,20 +74,30 @@ def build_model_for_company(
 
     # Slugify the user's own query, not the resolved official name -- matches
     # cli_analyze.py's single/multiyear/peer modes exactly, so this mode
-    # reuses the same cached data/<slug>/annual_report.pdf they already
-    # fetched instead of re-downloading under a second, slightly different
-    # directory name (resolve_company often appends "Ltd" etc. to the name).
-    pdf_path = DATA_DIR / _slugify(query) / "annual_report.pdf"
-    if not pdf_path.exists():
-        print(f"[build_model] fetching annual report for {primary_name}...", file=sys.stderr)
-        fetch_annual_report(out_path=pdf_path, company=company, ticker=ticker)
+    # reuses the same cached data/<slug>/annual_report*.pdf files they
+    # already fetched instead of re-downloading under a second, slightly
+    # different directory name (resolve_company often appends "Ltd" etc.
+    # to the name).
+    data_dir = DATA_DIR / _slugify(query)
 
-    print("[build_model] extracting tables (Table Transformer, local/free)...", file=sys.stderr)
-    pages = extract_pages(pdf_path)
+    print(f"[build_model] fetching up to {max_annual_reports} annual report(s) "
+          f"and extracting tables (Table Transformer, local/free) from each...", file=sys.stderr)
     extractor = TableExtractor()
-    tables = extractor.extract_all(pdf_path, pages)
-    extractor.unload()
-    financials = extract_financials(tables)
+    try:
+        financials_series, hist_years, financials = fetch_historical_series(
+            data_dir, primary_slug, extractor, max_reports=max_annual_reports,
+        )
+    finally:
+        extractor.unload()
+    if not hist_years:
+        raise FetchError(f"Could not fetch or extract any annual report for '{query}'.")
+
+    print("[build_model] fetching quarterly results (screener.in, for half-yearly figures, if published)...", file=sys.stderr)
+    try:
+        quarterly = fetch_quarterly_results(primary_slug)
+    except FetchError as exc:
+        print(f"[build_model] NOTE: no quarterly/half-yearly data available ({exc})", file=sys.stderr)
+        quarterly = None
 
     print("[build_model] fetching subject + peer trading multiples (screener.in ratios panel)...", file=sys.stderr)
     try:
@@ -124,13 +134,16 @@ def build_model_for_company(
     print(f"[build_model] building workbook -> {out_path}...", file=sys.stderr)
     build_financial_model(
         company_name=primary_name,
-        latest_fy=latest_fy or _default_latest_fy(),
+        latest_fy=latest_fy or max(hist_years) or _default_latest_fy(),
         financials=financials,
         out_path=out_path,
         shares_outstanding_cr=shares_cr,
         current_price=current_price,
         peer_comps=peer_comps,
         margin_pressure_flagged=margin_pressure,
+        hist_years=hist_years,
+        financials_series=financials_series,
+        quarterly=quarterly,
     )
     print(f"[build_model] done: {out_path}", file=sys.stderr)
     return out_path

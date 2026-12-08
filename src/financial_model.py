@@ -31,20 +31,31 @@ from pathlib import Path
 import openpyxl
 from openpyxl.chart import BarChart, LineChart, ScatterChart, Reference, Series
 from openpyxl.chart.marker import DataPoint
+from openpyxl.chart.series import SeriesLabel
 from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.chart.data_source import NumDataSource, NumRef
 from openpyxl.utils import get_column_letter
 
 from . import model_styles as S
 
-HIST_COLS = ["C", "D"]           # FY-1 A, FY A
-PROJ_COLS = ["E", "F", "G", "H", "I"]  # Y1E..Y5E
-ALL_COLS = HIST_COLS + PROJ_COLS
-N_PROJ = len(PROJ_COLS)
+N_PROJ = 5  # Y1E..Y5E -- always 5, regardless of how many historical years were found
 
 
 def _col(i: int) -> str:
     return get_column_letter(i)
+
+
+def _compute_cols(n_hist: int, n_proj: int = N_PROJ) -> tuple[list[str], list[str], list[str]]:
+    """Historical columns start at C; however many of them there are (as
+    few as 1, from a single filing, up to 6, from 3 merged annual reports
+    -- see historical.py), the N_PROJ projected columns always start
+    immediately after the last one, so every other tab's cross-sheet
+    references to 'the first projected column' stay correct without
+    knowing the historical count themselves."""
+    n_hist = max(n_hist, 1)
+    hist_cols = [get_column_letter(3 + i) for i in range(n_hist)]
+    proj_cols = [get_column_letter(3 + n_hist + i) for i in range(n_proj)]
+    return hist_cols, proj_cols, hist_cols + proj_cols
 
 
 # Row maps for the three statements -- shared across this module (DCF/Comps
@@ -66,13 +77,20 @@ CF_ROWS = {"pat": 6, "da": 7, "delta_recv": 8, "delta_payables": 9, "delta_inven
 @dataclass
 class ModelInputs:
     company_name: str
-    latest_fy: int  # e.g. 2026 -> historical cols are FY2025A, FY2026A
-    financials: dict  # from model_data.extract_financials()
+    latest_fy: int  # e.g. 2026 -> most recent historical column is FY2026A
+    financials: dict  # single-report (current, prior) pairs, from model_data.extract_financials() -- still
+                       # used for the Assumptions tab's default-driver math, which only ever needs the latest 2 years
     shares_outstanding_cr: float | None = None   # crore of shares
     current_price: float | None = None            # Rs
     peer_comps: list = field(default_factory=list)  # [{"name","pe","roe","roce","eps","ev_ebitda"}]
     sentiment_tone: str | None = None
     margin_pressure_flagged: bool = False  # from red-flag/sentiment scan -> nudge EBITDA margin default down
+    hist_years: list = field(default_factory=list)       # sorted ascending, e.g. [2021,2022,2023,2024,2025,2026]
+    financials_series: dict = field(default_factory=dict)  # {"Profit and Loss"|"Balance Sheet": {key: {year: value}}} -- from historical.py
+    quarterly: dict | None = None  # {"dates":[...], "sales":[...], "net_profit":[...]} from fetch.fetch_quarterly_results(), or None if unavailable
+    hist_cols: list = field(default_factory=list)   # set once in build_financial_model(), e.g. ["C","D","E","F","G","H"]
+    proj_cols: list = field(default_factory=list)   # e.g. ["I","J","K","L","M"]
+    all_cols: list = field(default_factory=list)
 
 
 def hv(financials: dict, statement: str, key: str, which: str) -> float | None:
@@ -97,9 +115,10 @@ def _write_hist_input(ws, row, col_letter, value, note_col=None):
     return cell
 
 
-def _year_headers(ws, row, latest_fy, label_suffix_hist="A", label_suffix_proj="E", start_col="C"):
-    years = [latest_fy - 1, latest_fy] + [latest_fy + i for i in range(1, N_PROJ + 1)]
-    suffixes = ["A", "A"] + ["E"] * N_PROJ
+def _year_headers(ws, row, m: "ModelInputs", start_col="C"):
+    n_proj = len(m.proj_cols)
+    years = list(m.hist_years) + [m.hist_years[-1] + i for i in range(1, n_proj + 1)]
+    suffixes = ["A"] * len(m.hist_years) + ["E"] * n_proj
     start_idx = openpyxl.utils.column_index_from_string(start_col)
     for i, (yr, suf) in enumerate(zip(years, suffixes)):
         c = ws.cell(row=row, column=start_idx + i, value=f"FY{yr}{suf}")
@@ -111,6 +130,7 @@ def _year_headers(ws, row, latest_fy, label_suffix_hist="A", label_suffix_proj="
 
 def _build_assumptions(wb, m: ModelInputs):
     ws = wb.create_sheet("Assumptions")
+    n_proj = len(m.proj_cols)
     # Columns C-I are the 7 data columns (2 historical + 5 projected, same
     # as every other sheet) -- any per-row note MUST go in column J (10) or
     # later, never in C-I: column I is the live Y5 assumption cell, and
@@ -126,7 +146,7 @@ def _build_assumptions(wb, m: ModelInputs):
 
     S.style_section(ws, "GROWTH & MARGIN ASSUMPTIONS", 4, 2, 6, fill=S.SECTION_FILL)
     ws.cell(row=5, column=2, value="Driver")
-    for i, pc in enumerate(PROJ_COLS):
+    for i, pc in enumerate(m.proj_cols):
         ws.cell(row=5, column=openpyxl.utils.column_index_from_string(pc), value=f"Y{i+1}").font = openpyxl.styles.Font(bold=True)
 
     rev_cur = hv(m.financials, "Profit and Loss", "revenue", "cur")
@@ -192,11 +212,11 @@ def _build_assumptions(wb, m: ModelInputs):
 
     for row, label, val, fmt, note in rows:
         S.write_label(ws, row, 2, label)
-        for yi, pc in enumerate(PROJ_COLS):
+        for yi, pc in enumerate(m.proj_cols):
             cell = ws[f"{pc}{row}"]
             if row == 6 and growth_should_fade:
                 terminal_proxy = 0.04
-                faded = val + (terminal_proxy * 1.5 - val) * (yi / (N_PROJ - 1))
+                faded = val + (terminal_proxy * 1.5 - val) * (yi / (n_proj - 1))
                 cell.value = round(faded, 4)
             else:
                 cell.value = round(val, 4)
@@ -240,29 +260,98 @@ def _build_assumptions(wb, m: ModelInputs):
     S.write_input(ws, 28, 3, round(default_exit_mult, 2), S.MULTIPLE_FMT,
                   note="rough proxy: 0.6x average peer P/E" if peer_pes else "generic placeholder -- no peer P/E available to proxy off")
 
-    S.style_section(ws, "NOTES", 30, 2, 6, fill=S.HISTORICAL_FILL)
+    hy_row = 30
+    S.style_section(ws, "HALF-YEARLY RESULTS (if published)", hy_row, 2, 6, fill=S.SECTION_FILL)
+    halves = _half_yearly_totals(m.quarterly)
+    if halves:
+        ws.cell(row=hy_row + 1, column=2,
+                value="Indian exchanges require quarterly, not half-yearly, disclosure -- H1/H2 below are "
+                      "Q1+Q2 and Q3+Q4 sums of screener.in's own published quarterly results.").font = S.placeholder_note_font()
+        ws.merge_cells(start_row=hy_row + 1, start_column=2, end_row=hy_row + 1, end_column=8)
+        headers = ["FY", "Half", "Sales (Rs cr)", "Net Profit (Rs cr)"]
+        hdr_row = hy_row + 2
+        for i, h in enumerate(headers):
+            ws.cell(row=hdr_row, column=2 + i, value=h).font = openpyxl.styles.Font(bold=True)
+        last_row = hdr_row
+        for i, (fy, half, sales, pat) in enumerate(halves):
+            rr_ = hdr_row + 1 + i
+            last_row = rr_
+            ws.cell(row=rr_, column=2, value=f"FY{fy}")
+            ws.cell(row=rr_, column=3, value=half)
+            S.write_input(ws, rr_, 4, round(sales, 2), S.ACCOUNTING_FMT)
+            S.write_input(ws, rr_, 5, round(pat, 2), S.ACCOUNTING_FMT)
+        notes_row = last_row + 2
+    else:
+        ws.cell(row=hy_row + 1, column=2,
+                value="Not available -- no quarterly results found on screener.in for this company "
+                      "(or a full H1/H2 pair wasn't published yet). Ask again once more quarters are filed.").font = S.placeholder_note_font()
+        ws.merge_cells(start_row=hy_row + 1, start_column=2, end_row=hy_row + 1, end_column=8)
+        notes_row = hy_row + 3
+
+    S.style_section(ws, "NOTES", notes_row, 2, 6, fill=S.HISTORICAL_FILL)
     notes = [
         "Blue = hardcoded input (edit freely). Amber fill = no reliable historical base was extracted for this default -- it is a generic placeholder, verify before use.",
         "EBITDA margin default is back-solved from extracted PBT + Finance costs + Depreciation (a real accounting identity), not a separate extraction.",
         "Capex and Cash Flow Statement line items are NOT reliably extractable from the source PDF (documented limitation) -- Capex %, D&A roll-forward and the debt schedule below are therefore simplifying assumptions, not extracted facts.",
         "Debt is held flat across all projected years (no new issuance/repayment schedule) -- a deliberate simplification, not a forecast that debt will not change.",
+        f"Historical columns span FY{m.hist_years[0]}-FY{m.hist_years[-1]} ({len(m.hist_years)} year(s)), built from up to 3 of the company's own annual reports (each already shows 2 years side by side) -- an older filing's figures are occasionally less cleanly extractable than the latest one's; spot-check the oldest 1-2 years against the source PDF before relying on them.",
     ]
     for i, n in enumerate(notes):
-        ws.cell(row=31 + i, column=2, value=n).font = S.placeholder_note_font()
-        ws.merge_cells(start_row=31 + i, start_column=2, end_row=31 + i, end_column=8)
+        ws.cell(row=notes_row + 1 + i, column=2, value=n).font = S.placeholder_note_font()
+        ws.merge_cells(start_row=notes_row + 1 + i, start_column=2, end_row=notes_row + 1 + i, end_column=8)
     return ws
+
+
+def _half_yearly_totals(quarterly: dict | None, max_halves: int = 4) -> list[tuple[int, str, float, float]]:
+    """Sums screener.in's own quarterly Sales/Net Profit into H1 (Q1+Q2,
+    i.e. the quarters ending Jun+Sep) and H2 (Q3+Q4, ending Dec+Mar) totals
+    per fiscal year -- only for a half where BOTH its quarters were found
+    with real (non-None) values. Returns the most recent `max_halves`
+    complete halves, oldest first, as [(fy, "H1"|"H2", sales, net_profit)].
+    Indian listed companies disclose quarterly, not half-yearly, results to
+    the exchanges -- this is a derived, not a separately published, figure."""
+    if not quarterly or not quarterly.get("dates"):
+        return []
+
+    def fy_half(date_str: str) -> tuple[int, str] | tuple[None, None]:
+        y, mo, _ = (int(p) for p in date_str.split("-"))
+        if mo in (6, 9):
+            return y + 1, "H1"
+        if mo == 12:
+            return y + 1, "H2"
+        if mo == 3:
+            return y, "H2"
+        return None, None
+
+    buckets: dict[tuple[int, str], list] = {}
+    dates, sales, nps = quarterly["dates"], quarterly.get("sales", []), quarterly.get("net_profit", [])
+    for i, d in enumerate(dates):
+        fy, half = fy_half(d)
+        if fy is None:
+            continue
+        s = sales[i] if i < len(sales) else None
+        p = nps[i] if i < len(nps) else None
+        buckets.setdefault((fy, half), []).append((s, p))
+
+    complete = []
+    for (fy, half), quarters in sorted(buckets.items()):
+        if len(quarters) == 2 and all(s is not None and p is not None for s, p in quarters):
+            total_sales = sum(s for s, _ in quarters)
+            total_pat = sum(p for _, p in quarters)
+            complete.append((fy, half, total_sales, total_pat))
+    return complete[-max_halves:]
 
 
 # --------------------------------------------------------------- Income Statement
 
 def _build_income_statement(wb, m: ModelInputs):
     ws = wb.create_sheet("Income Statement")
-    for c, w in zip("AB" + "".join(ALL_COLS), [2, 32] + [14] * len(ALL_COLS)):
+    for c, w in zip("AB" + "".join(m.all_cols), [2, 32] + [14] * len(m.all_cols)):
         ws.column_dimensions[c].width = w
     r = IS_ROWS
     S.style_title(ws, f"{m.company_name} -- Income Statement (Rs crore)", 1, 9)
     S.style_section(ws, "INCOME STATEMENT", 4, 2, 8)
-    _year_headers(ws, 5, m.latest_fy)
+    _year_headers(ws, 5, m)
 
     labels = {r["revenue"]: "Revenue from operations", r["growth_memo"]: "  Revenue growth %",
               r["margin_memo"]: "  EBITDA margin %", r["ebitda"]: "EBITDA", r["da"]: "Less: Depreciation & amortisation",
@@ -272,39 +361,38 @@ def _build_income_statement(wb, m: ModelInputs):
     for row, text in labels.items():
         S.write_label(ws, row, 2, text, bold=(row in (r["ebitda"], r["pbt"], r["pat"])))
 
-    pnl = m.financials.get("Profit and Loss", {})
-    rev_pair = pnl.get("revenue")
-    da_pair = pnl.get("depreciation")
-    interest_pair = pnl.get("finance_costs")
-    pbt_pair = pnl.get("pbt")
-    tax_pair = pnl.get("tax_expense")
-    pat_pair = pnl.get("pat")
+    pnl_series = m.financials_series.get("Profit and Loss", {})
 
-    for i, col in enumerate(HIST_COLS):
-        which = "cur" if i == 1 else "prior"
-        _write_hist_input(ws, r["revenue"], col, rev_pair[0] if (rev_pair and which == "cur") else (rev_pair[1] if rev_pair else None))
-        _write_hist_input(ws, r["da"], col, da_pair[0] if (da_pair and which == "cur") else (da_pair[1] if da_pair else None))
-        _write_hist_input(ws, r["interest"], col, interest_pair[0] if (interest_pair and which == "cur") else (interest_pair[1] if interest_pair else None))
-        _write_hist_input(ws, r["pbt"], col, pbt_pair[0] if (pbt_pair and which == "cur") else (pbt_pair[1] if pbt_pair else None))
-        _write_hist_input(ws, r["tax"], col, tax_pair[0] if (tax_pair and which == "cur") else (tax_pair[1] if tax_pair else None))
-        _write_hist_input(ws, r["pat"], col, pat_pair[0] if (pat_pair and which == "cur") else (pat_pair[1] if pat_pair else None))
-        S.write_formula(ws, r["ebitda"], ws[f"{col}1"].column, f"={col}{r['pbt']}+{col}{r['interest']}+{col}{r['da']}", S.ACCOUNTING_FMT, bold=True)
-        S.write_formula(ws, r["ebit"], ws[f"{col}1"].column, f"={col}{r['ebitda']}-{col}{r['da']}", S.ACCOUNTING_FMT)
-        S.write_formula(ws, r["margin_memo"], ws[f"{col}1"].column, f"={col}{r['ebitda']}/{col}{r['revenue']}", S.PERCENT_FMT)
-        if col == "D":
-            S.write_formula(ws, r["growth_memo"], 4, f"=D{r['revenue']}/C{r['revenue']}-1", S.PERCENT_FMT)
-    ws.cell(row=r["dividends"], column=3, value="n/a").font = S.placeholder_note_font()
-    ws.cell(row=r["dividends"], column=4, value="n/a -- historical dividend payout not reliably extracted").font = S.placeholder_note_font()
+    def sv(key, year):
+        return pnl_series.get(key, {}).get(year)
 
-    for i, col in enumerate(PROJ_COLS):
-        prev = HIST_COLS[-1] if i == 0 else PROJ_COLS[i - 1]
+    for i, col in enumerate(m.hist_cols):
+        yr = m.hist_years[i]
+        _write_hist_input(ws, r["revenue"], col, sv("revenue", yr))
+        _write_hist_input(ws, r["da"], col, sv("depreciation", yr))
+        _write_hist_input(ws, r["interest"], col, sv("finance_costs", yr))
+        _write_hist_input(ws, r["pbt"], col, sv("pbt", yr))
+        _write_hist_input(ws, r["tax"], col, sv("tax_expense", yr))
+        _write_hist_input(ws, r["pat"], col, sv("pat", yr))
+        cidx = ws[f"{col}1"].column
+        S.write_formula(ws, r["ebitda"], cidx, f"={col}{r['pbt']}+{col}{r['interest']}+{col}{r['da']}", S.ACCOUNTING_FMT, bold=True)
+        S.write_formula(ws, r["ebit"], cidx, f"={col}{r['ebitda']}-{col}{r['da']}", S.ACCOUNTING_FMT)
+        S.write_formula(ws, r["margin_memo"], cidx, f"={col}{r['ebitda']}/{col}{r['revenue']}", S.PERCENT_FMT)
+        if i > 0:
+            prev_col = m.hist_cols[i - 1]
+            S.write_formula(ws, r["growth_memo"], cidx, f"={col}{r['revenue']}/{prev_col}{r['revenue']}-1", S.PERCENT_FMT)
+        note = "n/a" if i < len(m.hist_cols) - 1 else "n/a -- historical dividend payout not reliably extracted"
+        ws.cell(row=r["dividends"], column=cidx, value=note).font = S.placeholder_note_font()
+
+    for i, col in enumerate(m.proj_cols):
+        prev = m.hist_cols[-1] if i == 0 else m.proj_cols[i - 1]
         S.write_formula(ws, r["revenue"], ws[f"{col}1"].column, f"={prev}{r['revenue']}*(1+Assumptions!{col}6)", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["growth_memo"], ws[f"{col}1"].column, f"={col}{r['revenue']}/{prev}{r['revenue']}-1", S.PERCENT_FMT)
         S.write_formula(ws, r["ebitda"], ws[f"{col}1"].column, f"={col}{r['revenue']}*Assumptions!{col}7", S.ACCOUNTING_FMT, bold=True, cross_sheet=True)
         S.write_formula(ws, r["margin_memo"], ws[f"{col}1"].column, f"={col}{r['ebitda']}/{col}{r['revenue']}", S.PERCENT_FMT)
         S.write_formula(ws, r["da"], ws[f"{col}1"].column, f"={col}{r['revenue']}*Assumptions!{col}9", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["ebit"], ws[f"{col}1"].column, f"={col}{r['ebitda']}-{col}{r['da']}", S.ACCOUNTING_FMT)
-        S.write_formula(ws, r["interest"], ws[f"{col}1"].column, f"='Balance Sheet'!$D${BS_ROWS['borrowings']}*Assumptions!{col}15", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["interest"], ws[f"{col}1"].column, f"='Balance Sheet'!${m.hist_cols[-1]}${BS_ROWS['borrowings']}*Assumptions!{col}15", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["pbt"], ws[f"{col}1"].column, f"={col}{r['ebit']}-{col}{r['interest']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["tax"], ws[f"{col}1"].column, f"={col}{r['pbt']}*Assumptions!{col}8", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["pat"], ws[f"{col}1"].column, f"={col}{r['pbt']}-{col}{r['tax']}", S.ACCOUNTING_FMT, bold=True)
@@ -317,13 +405,13 @@ def _build_income_statement(wb, m: ModelInputs):
 
 def _build_balance_sheet(wb, m: ModelInputs):
     ws = wb.create_sheet("Balance Sheet")
-    for c, w in zip("AB" + "".join(ALL_COLS), [2, 32] + [14] * len(ALL_COLS)):
+    for c, w in zip("AB" + "".join(m.all_cols), [2, 32] + [14] * len(m.all_cols)):
         ws.column_dimensions[c].width = w
     r = BS_ROWS
     S.style_title(ws, f"{m.company_name} -- Balance Sheet (Rs crore, simplified)", 1, 9)
     ws.cell(row=2, column=2, value="Simplified operating balance sheet: carries only the lines that drive the cash-flow cycle. 'Other assets' absorbs Investments/Intangibles/other non-current & current assets not individually modeled -- it will NOT tie to the company's full reported Total Assets.").font = S.placeholder_note_font()
     S.style_section(ws, "ASSETS", 4, 2, 8)
-    _year_headers(ws, 5, m.latest_fy)
+    _year_headers(ws, 5, m)
 
     asset_labels = {r["ppe"]: "Property, plant & equipment (net)", r["cash"]: "Cash and cash equivalents",
                     r["trade_receivables"]: "Trade receivables", r["inventories"]: "Inventories",
@@ -341,27 +429,27 @@ def _build_balance_sheet(wb, m: ModelInputs):
     for row, text in eq_labels.items():
         S.write_label(ws, row, 2, text, bold=(row in (r["total_equity"], r["total_liabilities"], r["total_equity_and_liabilities"])))
 
-    bs = m.financials.get("Balance Sheet", {})
-    pairs = {k: bs.get(k) for k in ("ppe", "cash", "trade_receivables", "inventories",
-                                     "equity_share_capital", "other_equity", "borrowings", "trade_payables_outstanding")}
+    bs_series = m.financials_series.get("Balance Sheet", {})
 
-    for i, col in enumerate(HIST_COLS):
-        idx = 0 if col == "C" else 1  # pair[0]=current(latest), pair[1]=prior
-        pick = (lambda pair: pair[1 - idx] if pair else None)
-        _write_hist_input(ws, r["ppe"], col, pick(pairs["ppe"]))
-        _write_hist_input(ws, r["cash"], col, pick(pairs["cash"]))
-        _write_hist_input(ws, r["trade_receivables"], col, pick(pairs["trade_receivables"]))
-        _write_hist_input(ws, r["inventories"], col, pick(pairs["inventories"]))
-        _write_hist_input(ws, r["equity_share_capital"], col, pick(pairs["equity_share_capital"]))
-        _write_hist_input(ws, r["other_equity"], col, pick(pairs["other_equity"]))
-        _write_hist_input(ws, r["borrowings"], col, pick(pairs["borrowings"]))
-        _write_hist_input(ws, r["trade_payables"], col, pick(pairs["trade_payables_outstanding"]))
+    def sv(key, year):
+        return bs_series.get(key, {}).get(year)
+
+    for i, col in enumerate(m.hist_cols):
+        yr = m.hist_years[i]
+        _write_hist_input(ws, r["ppe"], col, sv("ppe", yr))
+        _write_hist_input(ws, r["cash"], col, sv("cash", yr))
+        _write_hist_input(ws, r["trade_receivables"], col, sv("trade_receivables", yr))
+        _write_hist_input(ws, r["inventories"], col, sv("inventories", yr))
+        _write_hist_input(ws, r["equity_share_capital"], col, sv("equity_share_capital", yr))
+        _write_hist_input(ws, r["other_equity"], col, sv("other_equity", yr))
+        _write_hist_input(ws, r["borrowings"], col, sv("borrowings", yr))
+        _write_hist_input(ws, r["trade_payables"], col, sv("trade_payables_outstanding", yr))
         S.write_formula(ws, r["other_assets_plug"], ws[f"{col}1"].column,
                          f"={col}{r['total_equity_and_liabilities']}-({col}{r['ppe']}+{col}{r['cash']}+{col}{r['trade_receivables']}+{col}{r['inventories']})",
                          S.ACCOUNTING_FMT)
 
-    for i, col in enumerate(PROJ_COLS):
-        prev = HIST_COLS[-1] if i == 0 else PROJ_COLS[i - 1]
+    for i, col in enumerate(m.proj_cols):
+        prev = m.hist_cols[-1] if i == 0 else m.proj_cols[i - 1]
         S.write_formula(ws, r["ppe"], ws[f"{col}1"].column,
                          f"={prev}{r['ppe']}+'Cash Flow'!{col}{CF_ROWS['capex']}-'Income Statement'!{col}{IS_ROWS['da']}",
                          S.ACCOUNTING_FMT, cross_sheet=True)
@@ -378,7 +466,7 @@ def _build_balance_sheet(wb, m: ModelInputs):
         S.write_formula(ws, r["trade_payables"], ws[f"{col}1"].column,
                          f"='Income Statement'!{col}{IS_ROWS['revenue']}/365*Assumptions!{col}13", S.ACCOUNTING_FMT, cross_sheet=True)
 
-    for col in ALL_COLS:
+    for col in m.all_cols:
         cidx = ws[f"{col}1"].column
         S.write_formula(ws, r["total_assets"], cidx,
                          f"={col}{r['ppe']}+{col}{r['cash']}+{col}{r['trade_receivables']}+{col}{r['inventories']}+{col}{r['other_assets_plug']}",
@@ -396,12 +484,12 @@ def _build_balance_sheet(wb, m: ModelInputs):
 
 def _build_cash_flow(wb, m: ModelInputs):
     ws = wb.create_sheet("Cash Flow")
-    for c, w in zip("AB" + "".join(ALL_COLS) + "J", [2, 32] + [14] * len(ALL_COLS) + [55]):
+    for c, w in zip("AB" + "".join(m.all_cols) + "J", [2, 32] + [14] * len(m.all_cols) + [55]):
         ws.column_dimensions[c].width = w
     r = CF_ROWS
     S.style_title(ws, f"{m.company_name} -- Cash Flow Statement (Rs crore)", 1, 9)
     S.style_section(ws, "CASH FLOW FROM OPERATIONS", 4, 2, 8)
-    _year_headers(ws, 5, m.latest_fy)
+    _year_headers(ws, 5, m)
 
     labels = {r["pat"]: "Profit after tax (PAT)", r["da"]: "Add: Depreciation & amortisation",
               r["delta_recv"]: "(Increase)/decrease in trade receivables", r["delta_payables"]: "Increase/(decrease) in trade payables",
@@ -423,30 +511,34 @@ def _build_cash_flow(wb, m: ModelInputs):
     S.write_label(ws, r["opening_cash"], 2, "Opening cash balance")
     S.write_label(ws, r["closing_cash"], 2, "Closing cash balance", bold=True)
 
-    # Column C (oldest historical): no prior-year balance sheet to diff against.
-    ws.cell(row=r["pat"], column=3, value="n/a -- no prior-year balance sheet available to compute opening deltas").font = S.placeholder_note_font()
+    # Oldest historical column: no prior-year balance sheet to diff against.
+    ws.cell(row=r["pat"], column=ws[f"{m.hist_cols[0]}1"].column,
+            value="n/a -- no prior-year balance sheet available to compute opening deltas").font = S.placeholder_note_font()
 
-    col = "D"
-    cidx = ws[f"{col}1"].column
-    S.write_formula(ws, r["pat"], cidx, f"='Income Statement'!{col}{IS_ROWS['pat']}", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["da"], cidx, f"='Income Statement'!{col}{IS_ROWS['da']}", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["delta_recv"], cidx, f"=-('Balance Sheet'!{col}{BS_ROWS['trade_receivables']}-'Balance Sheet'!C{BS_ROWS['trade_receivables']})", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["delta_payables"], cidx, f"=('Balance Sheet'!{col}{BS_ROWS['trade_payables']}-'Balance Sheet'!C{BS_ROWS['trade_payables']})", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["delta_inventory"], cidx, f"=-('Balance Sheet'!{col}{BS_ROWS['inventories']}-'Balance Sheet'!C{BS_ROWS['inventories']})", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["cfo"], cidx, f"={col}{r['pat']}+{col}{r['da']}+{col}{r['delta_recv']}+{col}{r['delta_payables']}+{col}{r['delta_inventory']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_input(ws, r["capex"], cidx, 0, S.ACCOUNTING_FMT)
-    ws.cell(row=r["capex"], column=10, value="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)").font = S.placeholder_note_font()
-    S.write_formula(ws, r["cfi"], cidx, f"=-{col}{r['capex']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_input(ws, r["dividends_paid"], cidx, 0, S.ACCOUNTING_FMT)
-    ws.cell(row=r["dividends_paid"], column=10, value="placeholder -- actual historical dividend outflow not extracted").font = S.placeholder_note_font()
-    S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
-    S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
-    S.write_formula(ws, r["opening_cash"], cidx, f"='Balance Sheet'!C{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
-    S.write_formula(ws, r["closing_cash"], cidx, f"={col}{r['opening_cash']}+{col}{r['net_change_cash']}", S.ACCOUNTING_FMT, bold=True)
+    for i, col in enumerate(m.hist_cols[1:], start=1):
+        prev = m.hist_cols[i - 1]
+        cidx = ws[f"{col}1"].column
+        S.write_formula(ws, r["pat"], cidx, f"='Income Statement'!{col}{IS_ROWS['pat']}", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["da"], cidx, f"='Income Statement'!{col}{IS_ROWS['da']}", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["delta_recv"], cidx, f"=-('Balance Sheet'!{col}{BS_ROWS['trade_receivables']}-'Balance Sheet'!{prev}{BS_ROWS['trade_receivables']})", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["delta_payables"], cidx, f"=('Balance Sheet'!{col}{BS_ROWS['trade_payables']}-'Balance Sheet'!{prev}{BS_ROWS['trade_payables']})", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["delta_inventory"], cidx, f"=-('Balance Sheet'!{col}{BS_ROWS['inventories']}-'Balance Sheet'!{prev}{BS_ROWS['inventories']})", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["cfo"], cidx, f"={col}{r['pat']}+{col}{r['da']}+{col}{r['delta_recv']}+{col}{r['delta_payables']}+{col}{r['delta_inventory']}", S.ACCOUNTING_FMT, bold=True)
+        S.write_input(ws, r["capex"], cidx, 0, S.ACCOUNTING_FMT)
+        if i == 1:
+            ws.cell(row=r["capex"], column=10, value="placeholder -- Capex not reliably extractable from the Cash Flow Statement (known table-extraction limitation)").font = S.placeholder_note_font()
+        S.write_formula(ws, r["cfi"], cidx, f"=-{col}{r['capex']}", S.ACCOUNTING_FMT, bold=True)
+        S.write_input(ws, r["dividends_paid"], cidx, 0, S.ACCOUNTING_FMT)
+        if i == 1:
+            ws.cell(row=r["dividends_paid"], column=10, value="placeholder -- actual historical dividend outflow not extracted").font = S.placeholder_note_font()
+        S.write_input(ws, r["debt_raised"], cidx, 0, S.ACCOUNTING_FMT)
+        S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
+        S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
+        S.write_formula(ws, r["opening_cash"], cidx, f"='Balance Sheet'!{prev}{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
+        S.write_formula(ws, r["closing_cash"], cidx, f"={col}{r['opening_cash']}+{col}{r['net_change_cash']}", S.ACCOUNTING_FMT, bold=True)
 
-    for i, col in enumerate(PROJ_COLS):
-        prev = HIST_COLS[-1] if i == 0 else PROJ_COLS[i - 1]
+    for i, col in enumerate(m.proj_cols):
+        prev = m.hist_cols[-1] if i == 0 else m.proj_cols[i - 1]
         cidx = ws[f"{col}1"].column
         S.write_formula(ws, r["pat"], cidx, f"='Income Statement'!{col}{IS_ROWS['pat']}", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, r["da"], cidx, f"='Income Statement'!{col}{IS_ROWS['da']}", S.ACCOUNTING_FMT, cross_sheet=True)
@@ -465,7 +557,7 @@ def _build_cash_flow(wb, m: ModelInputs):
         S.write_formula(ws, r["cff"], cidx, f"=-{col}{r['dividends_paid']}+{col}{r['debt_raised']}", S.ACCOUNTING_FMT, bold=True)
         S.write_formula(ws, r["net_change_cash"], cidx, f"={col}{r['cfo']}+{col}{r['cfi']}+{col}{r['cff']}", S.ACCOUNTING_FMT, bold=True)
         if i == 0:
-            S.write_formula(ws, r["opening_cash"], cidx, f"='Balance Sheet'!D{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
+            S.write_formula(ws, r["opening_cash"], cidx, f"='Balance Sheet'!{m.hist_cols[-1]}{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
         else:
             S.write_formula(ws, r["opening_cash"], cidx, f"={prev}{r['closing_cash']}", S.ACCOUNTING_FMT)
         S.write_formula(ws, r["closing_cash"], cidx, f"={col}{r['opening_cash']}+{col}{r['net_change_cash']}", S.ACCOUNTING_FMT, bold=True)
@@ -476,12 +568,12 @@ def _build_cash_flow(wb, m: ModelInputs):
 
 def _build_dcf(wb, m: ModelInputs):
     ws = wb.create_sheet("DCF")
-    for c, w in zip("AB" + "".join(ALL_COLS), [2, 36] + [14] * len(ALL_COLS)):
+    for c, w in zip("AB" + "".join(m.all_cols), [2, 36] + [14] * len(m.all_cols)):
         ws.column_dimensions[c].width = w
     S.style_title(ws, f"{m.company_name} -- DCF Valuation (Rs crore)", 1, 9)
     S.style_section(ws, "UNLEVERED FREE CASH FLOW", 4, 2, 8)
-    _year_headers(ws, 5, m.latest_fy)
-    for col in HIST_COLS:
+    _year_headers(ws, 5, m)
+    for col in m.hist_cols:
         ws.cell(row=5, column=ws[f"{col}1"].column, value="n/a (forward-looking only)").font = S.placeholder_note_font()
 
     rr = {}
@@ -498,7 +590,7 @@ def _build_dcf(wb, m: ModelInputs):
         S.write_label(ws, row, 2, label, bold=(key in ("nopat", "fcf", "pv_fcf")))
         row += 1
 
-    for i, col in enumerate(PROJ_COLS):
+    for i, col in enumerate(m.proj_cols):
         cidx = ws[f"{col}1"].column
         S.write_formula(ws, rr["ebit"], cidx, f"='Income Statement'!{col}{IS_ROWS['ebit']}", S.ACCOUNTING_FMT, cross_sheet=True)
         S.write_formula(ws, rr["tax_on_ebit"], cidx, f"={col}{rr['ebit']}*Assumptions!{col}8", S.ACCOUNTING_FMT, cross_sheet=True)
@@ -515,11 +607,11 @@ def _build_dcf(wb, m: ModelInputs):
         S.write_formula(ws, rr["disc_factor"], cidx, f"=1/(1+Assumptions!$C$26)^{col}{rr['period']}", "0.000", cross_sheet=True)
         S.write_formula(ws, rr["pv_fcf"], cidx, f"={col}{rr['fcf']}*{col}{rr['disc_factor']}", S.ACCOUNTING_FMT, bold=True)
 
-    last_col = PROJ_COLS[-1]
+    last_col = m.proj_cols[-1]
     row += 1
     sum_pv_row = row
     S.write_label(ws, row, 2, "Sum of PV of explicit FCFs (Y1-Y5)", bold=True)
-    S.write_formula(ws, row, 3, f"=SUM({PROJ_COLS[0]}{rr['pv_fcf']}:{last_col}{rr['pv_fcf']})", S.ACCOUNTING_FMT, bold=True)
+    S.write_formula(ws, row, 3, f"=SUM({m.proj_cols[0]}{rr['pv_fcf']}:{last_col}{rr['pv_fcf']})", S.ACCOUNTING_FMT, bold=True)
     row += 2
 
     S.style_section(ws, "TERMINAL VALUE (both methods shown)", row, 2, 8)
@@ -553,7 +645,7 @@ def _build_dcf(wb, m: ModelInputs):
     row += 1
     net_debt_row = row
     S.write_label(ws, row, 2, "Less: Net debt (Borrowings - Cash, latest actual)")
-    S.write_formula(ws, row, 4, f"='Balance Sheet'!D{BS_ROWS['borrowings']}-'Balance Sheet'!D{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
+    S.write_formula(ws, row, 4, f"='Balance Sheet'!{m.hist_cols[-1]}{BS_ROWS['borrowings']}-'Balance Sheet'!{m.hist_cols[-1]}{BS_ROWS['cash']}", S.ACCOUNTING_FMT, cross_sheet=True)
     S.write_formula(ws, row, 5, f"=D{net_debt_row}", S.ACCOUNTING_FMT)
     row += 1
     eqv_row = row
@@ -645,7 +737,7 @@ def _build_comps(wb, m: ModelInputs, dcf_refs: dict):
     row += 1
     eps_row = row
     S.write_label(ws, row, 2, "Subject EPS (latest actual, Rs)")
-    S.write_formula(ws, row, 3, f"='Income Statement'!D{IS_ROWS['pat']}/DCF!D{dcf_refs['shares_row']}", S.PRICE_FMT, cross_sheet=True)
+    S.write_formula(ws, row, 3, f"='Income Statement'!{m.hist_cols[-1]}{IS_ROWS['pat']}/DCF!D{dcf_refs['shares_row']}", S.PRICE_FMT, cross_sheet=True)
     row += 1
     pe_val_row = row
     S.write_label(ws, row, 2, "Implied value/share -- P/E method (peer avg x EPS)", bold=True)
@@ -656,7 +748,7 @@ def _build_comps(wb, m: ModelInputs, dcf_refs: dict):
     if has_ev_ebitda:
         S.write_formula(
             ws, row, 3,
-            f"=(F{avg_row}*'Income Statement'!D{IS_ROWS['ebitda']}-DCF!D{dcf_refs['net_debt_row']})/DCF!D{dcf_refs['shares_row']}",
+            f"=(F{avg_row}*'Income Statement'!{m.hist_cols[-1]}{IS_ROWS['ebitda']}-DCF!D{dcf_refs['net_debt_row']})/DCF!D{dcf_refs['shares_row']}",
             S.PRICE_FMT, bold=True, cross_sheet=True)
     else:
         ws.cell(row=row, column=3, value="n/a -- see coverage note above").font = S.placeholder_note_font()
@@ -684,10 +776,10 @@ def _build_sensitivity(wb, m: ModelInputs, dcf_refs: dict):
     fcf_row, period_row = dcf_refs["fcf_row"], dcf_refs["disc_period_row"]
     net_debt_cell = f"DCF!$D${dcf_refs['net_debt_row']}"
     shares_cell = f"DCF!$D${dcf_refs['shares_row']}"
-    fcf_range = f"DCF!${PROJ_COLS[0]}${fcf_row}:${PROJ_COLS[-1]}${fcf_row}"
-    period_range = f"DCF!${PROJ_COLS[0]}${period_row}:${PROJ_COLS[-1]}${period_row}"
-    last_fcf_cell = f"DCF!${PROJ_COLS[-1]}${fcf_row}"
-    last_period_cell = f"DCF!${PROJ_COLS[-1]}${period_row}"
+    fcf_range = f"DCF!${m.proj_cols[0]}${fcf_row}:${m.proj_cols[-1]}${fcf_row}"
+    period_range = f"DCF!${m.proj_cols[0]}${period_row}:${m.proj_cols[-1]}${period_row}"
+    last_fcf_cell = f"DCF!${m.proj_cols[-1]}${fcf_row}"
+    last_period_cell = f"DCF!${m.proj_cols[-1]}${period_row}"
 
     def grid(title, row0, col_driver_label, col_driver_cell, col_offsets, col_fmt, tv_formula_fn):
         S.style_section(ws, title, row0, 2, 6)
@@ -727,7 +819,7 @@ def _build_sensitivity(wb, m: ModelInputs, dcf_refs: dict):
     grid(
         "WACC x EXIT EV/EBITDA MULTIPLE", next_row + 2, "Exit multiple",
         "Assumptions!$C$28", [-2, -1, 0, 1, 2], S.MULTIPLE_FMT,
-        lambda wacc_ref, mult_ref: f"'Income Statement'!{PROJ_COLS[-1]}{IS_ROWS['ebitda']}*{mult_ref}",
+        lambda wacc_ref, mult_ref: f"'Income Statement'!{m.proj_cols[-1]}{IS_ROWS['ebitda']}*{mult_ref}",
     )
     return ws
 
@@ -764,7 +856,7 @@ def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
     S.style_title(ws, f"{m.company_name} -- Valuation Dashboard", 1, 12)
 
     is_ws, comps_ws, dcf_ws = wb["Income Statement"], wb["Comps"], wb["DCF"]
-    last_col_idx = openpyxl.utils.column_index_from_string(ALL_COLS[-1])
+    last_col_idx = openpyxl.utils.column_index_from_string(m.all_cols[-1])
 
     # ---- Chart 1: Revenue (actual vs. forecast) with EBITDA margin % overlay ----
     # Both data refs span ONE row across several columns (one line-item's
@@ -782,8 +874,8 @@ def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
     series = bar.series[0]
     series.tx = None
     dpts = []
-    for i in range(len(ALL_COLS)):
-        color = NAVY if i < len(HIST_COLS) else LIGHT_BLUE
+    for i in range(len(m.all_cols)):
+        color = NAVY if i < len(m.hist_cols) else LIGHT_BLUE
         dpts.append(DataPoint(idx=i, spPr=GraphicalProperties(solidFill=color)))
     series.dPt = dpts
     series.graphicalProperties = GraphicalProperties(solidFill=LIGHT_BLUE)
@@ -868,12 +960,159 @@ def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
         scatter.height, scatter.width = 8, 14
         ws.add_chart(scatter, "B40")
 
-    row = 56
+    # ---- Chart 5: Revenue growth YoY (actuals vs. forecast) ----
+    growth_bar = BarChart()
+    growth_bar.title = "Revenue Growth YoY -- Actuals vs. Forecast (%)"
+    growth_bar.y_axis.numFmt = "0.0%"
+    growth_bar.style = 10
+    growth_data = Reference(is_ws, min_col=3, max_col=last_col_idx, min_row=IS_ROWS["growth_memo"])
+    growth_bar.add_data(growth_data, titles_from_data=False, from_rows=True)
+    growth_bar.set_categories(cats)
+    growth_bar.series[0].tx = None
+    gdpts = [DataPoint(idx=i, spPr=GraphicalProperties(solidFill=NAVY if i < len(m.hist_cols) else LIGHT_BLUE))
+             for i in range(len(m.all_cols))]
+    growth_bar.series[0].dPt = gdpts
+    growth_bar.height, growth_bar.width = 9, 18
+    ws.add_chart(growth_bar, "B58")
+
+    # ---- Chart 6: PAT trend (actuals vs. forecast) ----
+    pat_bar = BarChart()
+    pat_bar.title = "PAT Trend -- Actuals vs. Forecast (Rs crore)"
+    pat_bar.y_axis.title = "PAT (Rs cr)"
+    pat_bar.style = 10
+    pat_data = Reference(is_ws, min_col=3, max_col=last_col_idx, min_row=IS_ROWS["pat"])
+    pat_bar.add_data(pat_data, titles_from_data=False, from_rows=True)
+    pat_bar.set_categories(cats)
+    pat_bar.series[0].tx = None
+    pdpts = [DataPoint(idx=i, spPr=GraphicalProperties(solidFill=NAVY if i < len(m.hist_cols) else LIGHT_BLUE))
+             for i in range(len(m.all_cols))]
+    pat_bar.series[0].dPt = pdpts
+    pat_bar.height, pat_bar.width = 9, 18
+    ws.add_chart(pat_bar, "K58")
+
+    # ---- Helper block: ROE/ROCE and working-capital days, every year ----
+    # Computed fresh here (not read off any other tab) via plain accounting
+    # identities -- ROE = PAT / Total equity, ROCE = EBIT / (Total equity +
+    # Borrowings), DSO/DPO/Inventory days = that balance / revenue * 365.
+    # For projected years this reproduces the Assumptions-tab DSO/DPO/
+    # Inventory-Days *inputs* exactly (since that's how the projected
+    # Balance Sheet was itself built) -- the real new information is in the
+    # historical columns, where these are genuine derived-from-actuals
+    # metrics, not assumptions.
+    helper_row0 = 76
+    ws.cell(row=helper_row0, column=2, value="(helper data for the charts below)").font = S.placeholder_note_font()
+    metric_rows = {"roe": helper_row0 + 1, "roce": helper_row0 + 2, "dso": helper_row0 + 3,
+                   "dpo": helper_row0 + 4, "invdays": helper_row0 + 5}
+    ws.cell(row=metric_rows["roe"], column=2, value="ROE %")
+    ws.cell(row=metric_rows["roce"], column=2, value="ROCE %")
+    ws.cell(row=metric_rows["dso"], column=2, value="DSO (days)")
+    ws.cell(row=metric_rows["dpo"], column=2, value="DPO (days)")
+    ws.cell(row=metric_rows["invdays"], column=2, value="Inventory Days")
+    for col in m.all_cols:
+        S.write_formula(ws, metric_rows["roe"], ws[f"{col}1"].column,
+                         f"='Income Statement'!{col}{IS_ROWS['pat']}/'Balance Sheet'!{col}{BS_ROWS['total_equity']}",
+                         S.PERCENT_FMT, cross_sheet=True)
+        S.write_formula(ws, metric_rows["roce"], ws[f"{col}1"].column,
+                         f"='Income Statement'!{col}{IS_ROWS['ebit']}/('Balance Sheet'!{col}{BS_ROWS['total_equity']}+'Balance Sheet'!{col}{BS_ROWS['borrowings']})",
+                         S.PERCENT_FMT, cross_sheet=True)
+        S.write_formula(ws, metric_rows["dso"], ws[f"{col}1"].column,
+                         f"='Balance Sheet'!{col}{BS_ROWS['trade_receivables']}/'Income Statement'!{col}{IS_ROWS['revenue']}*365",
+                         "0.0", cross_sheet=True)
+        S.write_formula(ws, metric_rows["dpo"], ws[f"{col}1"].column,
+                         f"='Balance Sheet'!{col}{BS_ROWS['trade_payables']}/'Income Statement'!{col}{IS_ROWS['revenue']}*365",
+                         "0.0", cross_sheet=True)
+        S.write_formula(ws, metric_rows["invdays"], ws[f"{col}1"].column,
+                         f"='Balance Sheet'!{col}{BS_ROWS['inventories']}/'Income Statement'!{col}{IS_ROWS['revenue']}*365",
+                         "0.0", cross_sheet=True)
+
+    # ---- Chart 7: Return ratios trend (ROE & ROCE) ----
+    ret_line = LineChart()
+    ret_line.title = "Return Ratios Trend -- ROE & ROCE (%)"
+    ret_line.y_axis.numFmt = "0.0%"
+    roe_ref = Reference(ws, min_col=3, max_col=last_col_idx, min_row=metric_rows["roe"])
+    roce_ref = Reference(ws, min_col=3, max_col=last_col_idx, min_row=metric_rows["roce"])
+    ret_line.add_data(roe_ref, titles_from_data=False, from_rows=True)
+    ret_line.add_data(roce_ref, titles_from_data=False, from_rows=True)
+    ret_line.set_categories(cats)
+    ret_line.series[0].tx = SeriesLabel(v="ROE %")
+    ret_line.series[1].tx = SeriesLabel(v="ROCE %")
+    ret_line.series[0].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill=NAVY, w=20000))
+    ret_line.series[1].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill="BF8F00", w=20000))
+    ret_line.height, ret_line.width = 9, 18
+    ws.add_chart(ret_line, "B78")
+
+    # ---- Chart 8: Working-capital days trend (DSO, DPO, Inventory Days) ----
+    wc_line = LineChart()
+    wc_line.title = "Working Capital Days Trend"
+    dso_ref = Reference(ws, min_col=3, max_col=last_col_idx, min_row=metric_rows["dso"])
+    dpo_ref = Reference(ws, min_col=3, max_col=last_col_idx, min_row=metric_rows["dpo"])
+    inv_ref = Reference(ws, min_col=3, max_col=last_col_idx, min_row=metric_rows["invdays"])
+    wc_line.add_data(dso_ref, titles_from_data=False, from_rows=True)
+    wc_line.add_data(dpo_ref, titles_from_data=False, from_rows=True)
+    wc_line.add_data(inv_ref, titles_from_data=False, from_rows=True)
+    wc_line.set_categories(cats)
+    wc_line.series[0].tx = SeriesLabel(v="DSO")
+    wc_line.series[1].tx = SeriesLabel(v="DPO")
+    wc_line.series[2].tx = SeriesLabel(v="Inventory Days")
+    wc_line.series[0].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill=NAVY, w=20000))
+    wc_line.series[1].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill="BF8F00", w=20000))
+    wc_line.series[2].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill="375623", w=20000))
+    wc_line.height, wc_line.width = 9, 18
+    ws.add_chart(wc_line, "K78")
+
+    # ---- Chart 9: Peer ROE vs ROCE comparison (if peer data available) ----
+    if m.peer_comps:
+        last_peer_row = 4 + len(m.peer_comps)
+        peer_ret_bar = BarChart()
+        peer_ret_bar.type = "col"
+        peer_ret_bar.title = "Peer ROE vs. ROCE Comparison"
+        peer_ret_bar.y_axis.numFmt = "0.0%"
+        peer_ret_bar.style = 10
+        roe_data = Reference(comps_ws, min_col=4, max_col=4, min_row=4, max_row=last_peer_row)
+        roce_data = Reference(comps_ws, min_col=5, max_col=5, min_row=4, max_row=last_peer_row)
+        peer_ret_bar.add_data(roe_data, titles_from_data=True)
+        peer_ret_bar.add_data(roce_data, titles_from_data=True)
+        peer_ret_bar.set_categories(Reference(comps_ws, min_col=2, max_col=2, min_row=5, max_row=last_peer_row))
+        peer_ret_bar.series[0].graphicalProperties = GraphicalProperties(solidFill=NAVY)
+        peer_ret_bar.series[1].graphicalProperties = GraphicalProperties(solidFill="BF8F00")
+        peer_ret_bar.height, peer_ret_bar.width = 9, 14
+        ws.add_chart(peer_ret_bar, "B98")
+
+    # ---- Chart 10: DCF scenario (Bull / Base / Bear implied value/share) ----
+    # Reuses the Sensitivity tab's own WACC x terminal-growth grid (always
+    # built at row0=4, so these cell refs are structurally fixed) --
+    # Bull = lowest WACC + highest g (top-right), Bear = highest WACC +
+    # lowest g (bottom-left), Base = the unchanged-assumptions center cell.
+    scen_row0 = 96
+    ws.cell(row=scen_row0, column=11, value="(helper data for DCF scenario chart)").font = S.placeholder_note_font()
+    ws.cell(row=scen_row0 + 1, column=11, value="Scenario")
+    ws.cell(row=scen_row0 + 1, column=12, value="Value/share (Rs)")
+    scenarios = [("Bear", "=Sensitivity!C10"), ("Base", "=Sensitivity!E8"), ("Bull", "=Sensitivity!G6")]
+    for i, (name, formula) in enumerate(scenarios):
+        rr_ = scen_row0 + 2 + i
+        ws.cell(row=rr_, column=11, value=name)
+        S.write_formula(ws, rr_, 12, formula, S.PRICE_FMT, cross_sheet=True)
+    scen_bar = BarChart()
+    scen_bar.title = "DCF Scenario Analysis -- Bear / Base / Bull (Rs per share)"
+    scen_bar.style = 10
+    scen_data = Reference(ws, min_col=12, max_col=12, min_row=scen_row0 + 2, max_row=scen_row0 + 4)
+    scen_cats = Reference(ws, min_col=11, max_col=11, min_row=scen_row0 + 2, max_row=scen_row0 + 4)
+    scen_bar.add_data(scen_data, titles_from_data=False)
+    scen_bar.set_categories(scen_cats)
+    scen_bar.series[0].graphicalProperties = GraphicalProperties(solidFill=NAVY)
+    dpts3 = [DataPoint(idx=0, spPr=GraphicalProperties(solidFill="C00000")),
+             DataPoint(idx=1, spPr=GraphicalProperties(solidFill=NAVY)),
+             DataPoint(idx=2, spPr=GraphicalProperties(solidFill="375623"))]
+    scen_bar.series[0].dPt = dpts3
+    scen_bar.height, scen_bar.width = 9, 14
+    ws.add_chart(scen_bar, "K98")
+
+    row = 118
     ws.cell(row=row, column=2, value="Style notes").font = openpyxl.styles.Font(bold=True)
     notes = [
         "Chart types (clustered bar, line, scatter) and the football-field technique (stacked horizontal bar: invisible 'low' series + solid-navy '#1F4E79' range series, overlap=100) are taken directly from github.com/Nnd1106/anup-engineering-model's own 'Graphical Representation' sheet.",
         "The navy #1F4E79 used throughout matches that model's own chart color.",
-        "Two-tone actual-vs-forecast bar coloring and the sensitivity conditional-formatting heatmap (on the Sensitivity tab) are additions for this round's brief -- Anup's own model does not use either.",
+        "Two-tone actual-vs-forecast bar coloring, the ROE/ROCE and working-capital-days trend charts, the DCF scenario chart and the sensitivity conditional-formatting heatmap (on the Sensitivity tab) are additions for this round's brief -- Anup's own model does not have equivalents for all of these to borrow from.",
     ]
     for i, n in enumerate(notes):
         ws.cell(row=row + 1 + i, column=2, value=n).font = S.placeholder_note_font()
@@ -892,16 +1131,39 @@ def build_financial_model(
     current_price: float | None = None,
     peer_comps: list | None = None,
     margin_pressure_flagged: bool = False,
+    hist_years: list | None = None,
+    financials_series: dict | None = None,
+    quarterly: dict | None = None,
 ) -> Path:
     """Builds the full linked model + DCF + comps + sensitivity + dashboard
     workbook and saves it to out_path. Every number in it is either a
     hardcoded (blue) input seeded from model_data.extract_financials() /
-    fetch_ratios(), or a genuine openpyxl formula string -- no AI model of
-    any kind runs as part of building this file."""
+    historical.fetch_historical_series() / fetch_ratios(), or a genuine
+    openpyxl formula string -- no AI model of any kind runs as part of
+    building this file.
+
+    hist_years/financials_series (from historical.py) drive how many
+    historical columns the model gets -- as few as 1 (a single filing, the
+    legacy single-report path) up to 6 (3 merged annual reports). Callers
+    that don't have the multi-year series yet can omit both and the model
+    falls back to exactly the 2 years already in `financials`' own
+    (current, prior) pairs, same as before this was added."""
+    if not hist_years or not financials_series:
+        hist_years = [latest_fy - 1, latest_fy]
+        financials_series = {
+            stmt: {key: {hist_years[0]: pair[1], hist_years[1]: pair[0]}
+                   for key, pair in financials.get(stmt, {}).items()
+                   if isinstance(pair, tuple) and len(pair) == 2}
+            for stmt in ("Profit and Loss", "Balance Sheet")
+        }
+    hist_cols, proj_cols, all_cols = _compute_cols(len(hist_years))
+
     m = ModelInputs(
         company_name=company_name, latest_fy=latest_fy, financials=financials,
         shares_outstanding_cr=shares_outstanding_cr, current_price=current_price,
         peer_comps=peer_comps or [], margin_pressure_flagged=margin_pressure_flagged,
+        hist_years=hist_years, financials_series=financials_series, quarterly=quarterly,
+        hist_cols=hist_cols, proj_cols=proj_cols, all_cols=all_cols,
     )
     wb = openpyxl.Workbook()
     wb.remove(wb.active)

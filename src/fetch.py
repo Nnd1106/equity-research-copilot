@@ -180,6 +180,20 @@ def find_peers(screener_slug_url: str, limit: int = 3) -> list[dict]:
     return peers
 
 
+def _winlong(p: Path) -> Path:
+    """Windows' traditional ~260-char MAX_PATH silently fails plain
+    open()/mkdir() calls on an absolute path past that length -- easy to
+    hit here since this project's data/ can end up several folders deep
+    (e.g. inside a Claude Code scratch workspace) before the company
+    slug and filename are even added. The '\\\\?\\' extended-length prefix
+    tells Win32 to skip that legacy limit entirely; it's a no-op on any
+    other OS (the prefix is only recognized, and only needed, on Windows)."""
+    if __import__("os").name != "nt":
+        return p
+    resolved = str(p.resolve())
+    return Path(resolved) if resolved.startswith("\\\\?\\") else Path("\\\\?\\" + resolved)
+
+
 def download_pdf(url: str, dest_path: Path) -> Path:
     resp = _get(url, stream=True)
     if resp.status_code != 200:
@@ -189,12 +203,13 @@ def download_pdf(url: str, dest_path: Path) -> Path:
         raise FetchError(
             f"URL did not return a PDF (Content-Type: {content_type or 'unknown'}): {url}"
         )
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    _winlong(dest_path.parent).mkdir(parents=True, exist_ok=True)
+    long_dest = _winlong(dest_path)
+    tmp_path = long_dest.with_suffix(long_dest.suffix + ".part")
     with open(tmp_path, "wb") as f:
         for chunk in resp.iter_content(chunk_size=1 << 16):
             f.write(chunk)
-    tmp_path.replace(dest_path)
+    tmp_path.replace(long_dest)
     size_mb = dest_path.stat().st_size / 1e6
     if size_mb < 0.05:
         raise FetchError(f"Downloaded file from {url} is suspiciously small ({size_mb:.3f} MB)")
@@ -270,6 +285,63 @@ def fetch_ratios(screener_slug_url: str) -> dict:
             continue
         ratios[name] = values[0] if len(values) == 1 else values
     return ratios
+
+
+def fetch_quarterly_results(screener_slug_url: str) -> dict:
+    """Parse screener.in's 'Quarterly Results' table (Sales, Net Profit --
+    free, keyless, same page as fetch_ratios()). Indian listed companies
+    disclose quarterly, not half-yearly, figures to the exchanges; this is
+    the source `_build_half_yearly_note` sums into H1/H2 totals.
+
+    Returns {"dates": ["2023-09-30", ...], "sales": [float|None, ...],
+    "net_profit": [float|None, ...]}, oldest quarter first, same length and
+    order for every list. A company whose screener.in page has no quarterly
+    section (rare, but seen for some newly-listed or thinly-covered names)
+    raises FetchError -- callers should treat that as "not available", not
+    retry."""
+    standalone_url = re.sub(r"/consolidated/?$", "/", screener_slug_url.rstrip("/") + "/")
+    url = urljoin(SCREENER_BASE, standalone_url)
+    resp = _get(url)
+    if resp.status_code != 200:
+        raise FetchError(f"Could not load screener.in page {url} for quarterly results: HTTP {resp.status_code}")
+    html = resp.text
+    idx = html.find('id="quarters"')
+    if idx == -1:
+        raise FetchError(f"No 'Quarterly Results' section found on {url}")
+    end = html.find("</table>", idx)
+    table = html[idx:end] if end != -1 else html[idx : idx + 40000]
+
+    dates = re.findall(r'data-date-key="(\d{4}-\d{2}-\d{2})"', table)
+    if not dates:
+        raise FetchError(f"Quarterly Results table on {url} had no dated columns")
+
+    def _row(label: str) -> list[float | None]:
+        # The label cell wraps its text in a toggle <button> (for rows with
+        # a YoY-growth expander, e.g. "Sales<span>+</span>") rather than
+        # holding it as plain text, and a separate *hidden* <tr> repeats the
+        # same label for that growth sub-row -- so every <tr> is scanned,
+        # tags stripped from its first <td>, and the hidden/growth one is
+        # skipped by its own distinct label ("YoY ... growth").
+        for row_attrs, body in re.findall(r"<tr([^>]*)>(.*?)</tr>", table, re.S):
+            if "hidden" in row_attrs:
+                continue
+            first_td = re.search(r'<td class="text">(.*?)</td>', body, re.S)
+            if not first_td:
+                continue
+            row_label = re.sub(r"<[^>]+>", "", first_td.group(1))
+            row_label = re.sub(r"&nbsp;", " ", row_label)
+            row_label = re.sub(r"\s+", " ", row_label).strip().rstrip("+").strip()
+            if row_label != label:
+                continue
+            cells = re.findall(r'<td[^>]*>\s*([\d,.\-]*)\s*</td>', body)
+            out: list[float | None] = []
+            for c in cells[: len(dates)]:
+                c = c.strip()
+                out.append(float(c.replace(",", "")) if c else None)
+            return out
+        return []
+
+    return {"dates": dates, "sales": _row("Sales"), "net_profit": _row("Net Profit")}
 
 
 def fetch_annual_reports_multi(
