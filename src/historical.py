@@ -36,8 +36,8 @@ def fetch_historical_series(
     screener_slug_url: str,
     extractor: TableExtractor,
     max_reports: int = MAX_REPORTS,
-) -> tuple[dict, list[int], dict]:
-    """Returns (series, years, latest_financials):
+) -> tuple[dict, list[int], dict, list[dict]]:
+    """Returns (series, years, latest_financials, sources):
       - series[statement][key] = {year: value}, across every distinct
         fiscal year any fetched report covered.
       - years: sorted ascending list of those distinct fiscal years.
@@ -47,6 +47,10 @@ def fetch_historical_series(
         callers that need that exact shape (e.g. the revenue/total-income
         proxy flag, or the margin-pressure YoY check) keep working
         unchanged.
+      - sources: [{"label": "Annual Report 2026", "url": "https://..."}],
+        one per report actually fetched and extracted (not every one
+        merely found/skipped) -- for the Home tab's citations, so every
+        number on the sheet traces back to a real, clickable filing.
 
     Best-effort throughout: a company with fewer annual reports on
     screener.in than `max_reports` simply yields fewer years. Only raises
@@ -65,6 +69,7 @@ def fetch_historical_series(
     series: dict = {"Profit and Loss": {}, "Balance Sheet": {}}
     years: set[int] = set()
     latest_financials: dict = {}
+    sources: list[dict] = []
 
     for i, report in enumerate(picked):
         latest_yr = _year_from_label(report.label)
@@ -100,6 +105,7 @@ def fetch_historical_series(
         financials = extract_financials(tables)
         if i == 0:
             latest_financials = financials
+        sources.append({"label": report.label, "url": report.pdf_url})
 
         prior_yr = latest_yr - 1 if latest_yr else None
         for stmt in ("Profit and Loss", "Balance Sheet"):
@@ -123,4 +129,4 @@ def fetch_historical_series(
         if prior_yr:
             years.add(prior_yr)
 
-    return series, sorted(years), latest_financials
+    return series, sorted(years), latest_financials, sources

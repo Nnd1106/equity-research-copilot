@@ -23,6 +23,7 @@ from pathlib import Path
 from .fetch import FetchError, fetch_quarterly_results, fetch_ratios, find_peers, resolve_company
 from .financial_model import build_financial_model
 from .historical import fetch_historical_series
+from .market_data import fetch_daily_closes, ticker_from_screener_slug
 from .tables import TableExtractor
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -84,7 +85,7 @@ def build_model_for_company(
           f"and extracting tables (Table Transformer, local/free) from each...", file=sys.stderr)
     extractor = TableExtractor()
     try:
-        financials_series, hist_years, financials = fetch_historical_series(
+        financials_series, hist_years, financials, report_sources = fetch_historical_series(
             data_dir, primary_slug, extractor, max_reports=max_annual_reports,
         )
     finally:
@@ -111,6 +112,25 @@ def build_model_for_company(
     current_price = subject_ratios.get("Current Price")
     if subject_ratios.get("Market Cap") and current_price:
         shares_cr = subject_ratios["Market Cap"] / current_price
+
+    # Yahoo Finance's own previous-trading-day close -- preferred over
+    # screener.in's "Current Price" for valuation purposes (it can lag;
+    # Yahoo's daily chart is refreshed every close) -- and the one place
+    # this project gets a real historical daily-return series from, for
+    # the Risk Analysis tab's VaR / Expected Shortfall. Best-effort: a
+    # ticker mismatch (e.g. after a corporate action renames/delists the
+    # old NSE symbol) or a network hiccup just means no price series and
+    # a fallback to screener.in's own current price, never a crash.
+    price_series = None
+    ticker = ticker_from_screener_slug(primary_slug)
+    if ticker:
+        print(f"[build_model] fetching daily closes for {ticker}.NS (Yahoo Finance, free)...", file=sys.stderr)
+        try:
+            price_series = fetch_daily_closes(ticker, range_="2y")
+            current_price = price_series.latest_close
+        except FetchError as exc:
+            print(f"[build_model] WARNING: could not fetch Yahoo Finance price history for {ticker}.NS ({exc}); "
+                  f"falling back to screener.in's current price, and the Risk Analysis tab will be skipped", file=sys.stderr)
 
     peer_comps = []
     try:
@@ -144,6 +164,9 @@ def build_model_for_company(
         hist_years=hist_years,
         financials_series=financials_series,
         quarterly=quarterly,
+        report_sources=report_sources,
+        screener_url=primary_slug,
+        price_series=price_series,
     )
     print(f"[build_model] done: {out_path}", file=sys.stderr)
     return out_path

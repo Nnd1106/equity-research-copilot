@@ -93,6 +93,9 @@ class ModelInputs:
     hist_cols: list = field(default_factory=list)   # set once in build_financial_model(), e.g. ["C","D","E","F","G","H"]
     proj_cols: list = field(default_factory=list)   # e.g. ["I","J","K","L","M"]
     all_cols: list = field(default_factory=list)
+    report_sources: list = field(default_factory=list)  # [{"label","url"}], from historical.fetch_historical_series() -- for the Home tab's Sources section
+    screener_url: str | None = None  # screener.in slug, e.g. "/company/TATAMOTORS/consolidated/" -- also a Sources entry
+    price_series: object = None  # market_data.PriceSeries | None -- daily NSE closes, for the Risk Analysis tab
 
 
 def hv(financials: dict, statement: str, key: str, which: str) -> float | None:
@@ -158,7 +161,8 @@ HOME_TOC = [
     ("Comps", "Peer trading multiples (P/E, ROE, ROCE, EV/EBITDA) and the implied valuation range from them."),
     ("Sensitivity", "Live WACC x terminal-growth and WACC x exit-multiple grids, color-scaled by implied value."),
     ("Monte Carlo", "1,000 live random DCF trials (Press F9 to re-run) -- a distribution, not a single point estimate, for the implied value per share."),
-    ("Dashboard", "Revenue/margin trends, valuation football field, DCF scenarios and peer comps, all in one view."),
+    ("Graphical Representation", "Revenue, profitability, PAT/EPS and return-ratio trends, valuation football field, EV/EBITDA vs. margin, DCF scenarios and peer comps, all in one view."),
+    ("Risk Analysis", "Historical daily-return volatility, Value-at-Risk and Expected Shortfall, from the stock's own free Yahoo Finance price history."),
 ]
 
 
@@ -180,14 +184,42 @@ def _build_home(wb, m: ModelInputs, sheet_order: list[str]):
         f"Income Statement and Balance Sheet tabs are extracted directly from {m.company_name}'s own annual "
         f"report filings, using Microsoft's free, open-weight Table Transformer (object detection on the PDF's "
         f"table grids, read against its own text layer) -- not OCR, and not any AI/LLM, at build time or run "
-        f"time. Trading multiples, peer data and quarterly results come from screener.in. Every projected-year "
-        f"cell beyond those extracted anchors is a genuine Excel formula referencing the Assumptions tab, never "
-        f"a typed-in number."
+        f"time. Trading multiples, peer data and quarterly results come from screener.in; the current price and "
+        f"the Risk Analysis tab's return history come from Yahoo Finance. Every projected-year cell beyond those "
+        f"extracted anchors is a genuine Excel formula referencing the Assumptions tab, never a typed-in number."
     )
     ws.cell(row=row, column=2, value=about).font = openpyxl.styles.Font(size=10)
     ws.merge_cells(start_row=row, start_column=2, end_row=row + 2, end_column=8)
     ws.row_dimensions[row].height = 15
     row += 4
+
+    # Author & model info sits right after "About" and before "Contents" --
+    # moved up from the bottom of the sheet per this round's brief.
+    S.style_section(ws, "AUTHOR & MODEL INFORMATION", row, 2, 6)
+    row += 1
+    info = [
+        ("Author", "Niranjan Desai"),
+        ("Built", date.today().strftime("%d %B %Y")),
+        ("Purpose", "Research and educational use."),
+        ("Data sources", "screener.in (ratios, peer data, quarterly results); Yahoo Finance (current price, daily return history); the company's own annual report filings (financial statements)."),
+        ("Methodology", "Table Transformer (Microsoft, open-weight, free) for statement extraction; deterministic openpyxl formula-writing for every projection, DCF, comp, sensitivity, Monte Carlo and risk cell. No AI/LLM used to build or populate this workbook."),
+    ]
+    for label, value in info:
+        ws.cell(row=row, column=2, value=label).font = openpyxl.styles.Font(bold=True)
+        value_cell = ws.cell(row=row, column=3, value=value)
+        value_cell.font = openpyxl.styles.Font(size=9)
+        if label == "Author":
+            value_cell.font = openpyxl.styles.Font(size=10, bold=True, color=S.AUTHOR_HIGHLIGHT_TEXT_COLOR)
+            value_cell.fill = S.AUTHOR_HIGHLIGHT_FILL
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+        row += 1
+    row += 1
+    ws.cell(row=row, column=2,
+            value="Figures in Rs crore unless stated. Disclaimer: this model is prepared for illustrative and "
+                  "educational purposes only and does not constitute investment advice or a recommendation to "
+                  "buy or sell any security.").font = S.placeholder_note_font()
+    ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=8)
+    row += 2
 
     S.style_section(ws, "CONTENTS", row, 2, 6)
     row += 1
@@ -228,28 +260,40 @@ def _build_home(wb, m: ModelInputs, sheet_order: list[str]):
     ws.cell(row=row, column=3,
             value="Thick orange border: this historical figure swung >60% year-on-year -- a hover comment explains, verify against the source filing.").font = openpyxl.styles.Font(size=9)
     ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+    row += 1
+    green_swatch = ws.cell(row=row, column=2, value="Name")
+    green_swatch.font = openpyxl.styles.Font(bold=True, color=S.AUTHOR_HIGHLIGHT_TEXT_COLOR)
+    green_swatch.fill = S.AUTHOR_HIGHLIGHT_FILL
+    ws.cell(row=row, column=3,
+            value="Green fill: the author's own byline -- on every tab's title row, and above, under Author & Model Information.").font = openpyxl.styles.Font(size=9)
+    ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
     row += 2
 
-    S.style_section(ws, "AUTHOR & MODEL INFORMATION", row, 2, 6)
+    # Sources -- every dataset this workbook actually pulled from, numbered
+    # and hyperlinked straight to it, so any figure on the sheet can be
+    # traced back to where it came from.
+    S.style_section(ws, "SOURCES", row, 2, 6)
     row += 1
-    info = [
-        ("Author", "Niranjan Desai"),
-        ("Built", date.today().strftime("%d %B %Y")),
-        ("Purpose", "Research and educational use."),
-        ("Data sources", "screener.in (ratios, peer data, quarterly results); the company's own annual report filings (financial statements)."),
-        ("Methodology", "Table Transformer (Microsoft, open-weight, free) for statement extraction; deterministic openpyxl formula-writing for every projection, DCF, comp, sensitivity and Monte Carlo cell. No AI/LLM used to build or populate this workbook."),
-    ]
-    for label, value in info:
-        ws.cell(row=row, column=2, value=label).font = openpyxl.styles.Font(bold=True)
-        ws.cell(row=row, column=3, value=value).font = openpyxl.styles.Font(size=9)
-        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=8)
+    sources: list[tuple[str, str | None]] = []
+    for src in m.report_sources:
+        sources.append((f"{m.company_name} -- {src['label']} (annual report, PDF)", src.get("url")))
+    if not m.report_sources:
+        sources.append((f"{m.company_name} -- annual report filing (financial statements)", None))
+    if m.screener_url:
+        sources.append(("screener.in -- trading multiples, peer data, quarterly results",
+                         f"https://www.screener.in{m.screener_url}"))
+    if m.price_series is not None:
+        sources.append((f"Yahoo Finance -- daily closing price history ({m.price_series.symbol}), "
+                         f"for the current price and the Risk Analysis tab", None))
+    sources.append(("Microsoft Table Transformer (open-weight, free) -- PDF table extraction",
+                     "https://github.com/microsoft/table-transformer"))
+    for i, (label, url) in enumerate(sources, start=1):
+        cell = ws.cell(row=row, column=2, value=f"{i}.  {label}")
+        cell.font = S.hyperlink_font() if url else openpyxl.styles.Font(size=9)
+        if url:
+            cell.hyperlink = url
+        ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=8)
         row += 1
-    row += 1
-    ws.cell(row=row, column=2,
-            value="Figures in Rs crore unless stated. Disclaimer: this model is prepared for illustrative and "
-                  "educational purposes only and does not constitute investment advice or a recommendation to "
-                  "buy or sell any security.").font = S.placeholder_note_font()
-    ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=8)
     return ws
 
 
@@ -1222,11 +1266,11 @@ LIGHT_BLUE = "9DC3E6"
 
 
 def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
-    ws = wb.create_sheet("Dashboard")
+    ws = wb.create_sheet("Graphical Representation")
     ws.sheet_properties.tabColor = "8E1C2F"  # Anup model's own dashboard tab color
     for c, w in zip("ABCDEFGHIJKLMNOP", [2] + [12] * 15):
         ws.column_dimensions[c].width = w
-    S.style_title(ws, f"{m.company_name} -- Valuation Dashboard", 1, 12)
+    S.style_title(ws, f"{m.company_name} -- Graphical Representation", 1, 12)
 
     is_ws, comps_ws, dcf_ws = wb["Income Statement"], wb["Comps"], wb["DCF"]
     last_col_idx = openpyxl.utils.column_index_from_string(m.all_cols[-1])
@@ -1317,21 +1361,53 @@ def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
     ff.height, ff.width = 7, 14
     ws.add_chart(ff, "H22")
 
-    # ---- Chart 4: EV/EBITDA vs EBITDA margin (peer scatter, Anup-style) ----
-    if m.peer_comps and comps_refs.get("has_ev_ebitda"):
-        last_peer_row = 4 + len(m.peer_comps)
-        scatter = ScatterChart()
-        scatter.title = "Peer EV/EBITDA vs. ROE %"
-        xvalues = Reference(comps_ws, min_col=4, max_col=4, min_row=5, max_row=last_peer_row)
-        yvalues = Reference(comps_ws, min_col=6, max_col=6, min_row=5, max_row=last_peer_row)
-        s = Series(yvalues, xvalues, title="Peers")
-        s.marker.symbol = "circle"
-        s.graphicalProperties.line.noFill = True
-        scatter.series.append(s)
-        scatter.x_axis.title = "ROE %"
-        scatter.y_axis.title = "EV/EBITDA"
-        scatter.height, scatter.width = 8, 14
-        ws.add_chart(scatter, "B40")
+    # ---- Chart 4: EV/EBITDA vs EBITDA margin (subject, every hist+proj year) ----
+    # screener.in's free ratios panel doesn't publish peer EV/EBITDA (see the
+    # Comps tab's own note on this), so a peer-scatter version of this chart
+    # is built on data that is, in practice, always missing -- it never
+    # rendered. Built instead from the subject's own numbers, which this
+    # model already has for every year: EV_y = (current price x shares,
+    # held constant -- this model treats both as a single current snapshot
+    # everywhere else too, e.g. the DCF's own "implied upside vs. current
+    # price") + that year's own Borrowings - Cash (so net debt still moves
+    # with the actual balance sheet), over that year's own EBITDA. Plotted
+    # against EBITDA margin % (already computed for every column, row
+    # IS_ROWS['margin_memo']) across the same hist/forecast split as every
+    # other chart on this tab. Placed in far-right columns well below every
+    # chart's footprint (not tucked under the chart it feeds, same reason
+    # the football-field and DCF-scenario helper blocks above sit clear of
+    # their own charts) -- a chart's data source can live anywhere on the
+    # sheet, so this doesn't need to be anywhere near where "scatter" floats.
+    ev_row0 = 134
+    ws.cell(row=ev_row0, column=11, value="(helper data for EV/EBITDA vs. EBITDA margin chart)").font = S.placeholder_note_font()
+    ev_ebitda_row = ev_row0 + 1
+    ws.cell(row=ev_ebitda_row, column=11, value="EV/EBITDA (x)")
+    for i, col in enumerate(m.all_cols):
+        S.write_formula(
+            ws, ev_ebitda_row, 12 + i,
+            f"=(DCF!$D${dcf_refs['current_price_row']}*DCF!$D${dcf_refs['shares_row']}"
+            f"+'Balance Sheet'!{col}{BS_ROWS['borrowings']}-'Balance Sheet'!{col}{BS_ROWS['cash']})"
+            f"/'Income Statement'!{col}{IS_ROWS['ebitda']}",
+            S.MULTIPLE_FMT, cross_sheet=True,
+        )
+    scatter = ScatterChart()
+    scatter.title = "EV/EBITDA vs. EBITDA Margin -- Actuals vs. Forecast"
+    xvalues = Reference(is_ws, min_col=3, max_col=last_col_idx, min_row=IS_ROWS["margin_memo"])
+    yvalues = Reference(ws, min_col=12, max_col=11 + len(m.all_cols), min_row=ev_ebitda_row)
+    s = Series(yvalues, xvalues, title=m.company_name)
+    s.marker.symbol = "circle"
+    s.graphicalProperties.line.noFill = True
+    dpts4 = []
+    for i in range(len(m.all_cols)):
+        color = NAVY if i < len(m.hist_cols) else "BF8F00"
+        dpts4.append(DataPoint(idx=i, spPr=GraphicalProperties(solidFill=color)))
+    s.dPt = dpts4
+    scatter.series.append(s)
+    scatter.x_axis.title = "EBITDA margin %"
+    scatter.x_axis.numFmt = "0.0%"
+    scatter.y_axis.title = "EV/EBITDA (x)"
+    scatter.height, scatter.width = 8, 14
+    ws.add_chart(scatter, "B40")
 
     # ---- Chart 5: Revenue growth YoY (actuals vs. forecast) ----
     growth_bar = BarChart()
@@ -1480,17 +1556,258 @@ def _build_dashboard(wb, m: ModelInputs, dcf_refs: dict, comps_refs: dict):
     scen_bar.height, scen_bar.width = 9, 14
     ws.add_chart(scen_bar, "K98")
 
-    row = 118
+    # ---- Chart 11: EPS trend (actuals vs. forecast) ----
+    # PAT per share, every hist+proj column -- shares held at the single
+    # current count used throughout this model (DCF/Comps do the same, no
+    # dilution modeled), so this is purely PAT's own trend re-based to a
+    # per-share figure, not an independent EPS projection.
+    eps_row0 = 116
+    ws.cell(row=eps_row0, column=11, value="(helper data for EPS trend chart)").font = S.placeholder_note_font()
+    eps_row = eps_row0 + 1
+    ws.cell(row=eps_row, column=11, value="EPS (Rs)")
+    for i, col in enumerate(m.all_cols):
+        S.write_formula(
+            ws, eps_row, 12 + i,
+            f"='Income Statement'!{col}{IS_ROWS['pat']}/DCF!$D${dcf_refs['shares_row']}",
+            S.PRICE_FMT, cross_sheet=True,
+        )
+    eps_line = LineChart()
+    eps_line.title = "EPS Trend -- Actuals vs. Forecast (Rs/share)"
+    eps_line.y_axis.title = "EPS (Rs)"
+    eps_data = Reference(ws, min_col=12, max_col=11 + len(m.all_cols), min_row=eps_row)
+    eps_line.add_data(eps_data, titles_from_data=False, from_rows=True)
+    eps_line.set_categories(cats)
+    eps_line.series[0].tx = None
+    eps_line.series[0].graphicalProperties = GraphicalProperties(ln=openpyxl.drawing.line.LineProperties(solidFill=NAVY, w=20000))
+    eps_line.height, eps_line.width = 9, 18
+    ws.add_chart(eps_line, "B118")
+
+    row = 136
     ws.cell(row=row, column=2, value="Style notes").font = openpyxl.styles.Font(bold=True)
     notes = [
         "Chart types (clustered bar, line, scatter) and the football-field technique (stacked horizontal bar: invisible 'low' series + solid-navy '#1F4E79' range series, overlap=100) are taken directly from github.com/Nnd1106/anup-engineering-model's own 'Graphical Representation' sheet.",
         "The navy #1F4E79 used throughout matches that model's own chart color.",
-        "Two-tone actual-vs-forecast bar coloring, the ROE/ROCE and working-capital-days trend charts, the DCF scenario chart and the sensitivity conditional-formatting heatmap (on the Sensitivity tab) are additions for this round's brief -- Anup's own model does not have equivalents for all of these to borrow from.",
+        "Two-tone actual-vs-forecast bar coloring, the ROE/ROCE, working-capital-days and EPS trend charts, the EV/EBITDA-vs-margin scatter, the DCF scenario chart and the sensitivity conditional-formatting heatmap (on the Sensitivity tab) are additions for this round's brief -- Anup's own model does not have equivalents for all of these to borrow from.",
     ]
     for i, n in enumerate(notes):
         ws.cell(row=row + 1 + i, column=2, value=n).font = S.placeholder_note_font()
         ws.merge_cells(start_row=row + 1 + i, start_column=2, end_row=row + 1 + i, end_column=12)
     return ws
+
+
+# ----------------------------------------------------------- Risk Analysis
+
+def _build_risk_analysis(wb, m: ModelInputs):
+    """VaR and Expected Shortfall, computed live (real Excel formulas) from
+    a genuine historical daily-return series -- not a guessed volatility
+    assumption. The daily closes themselves are the one hardcoded input
+    here (sourced from Yahoo Finance's free, keyless chart API, same
+    convention as every other externally-sourced anchor in this workbook:
+    blue/input font, never fabricated); every statistic below them --
+    volatility, both VaR methods, Expected Shortfall -- is a live formula
+    over that input column, so re-running the build with a fresher price
+    history recalculates everything downstream automatically.
+
+    Two VaR methods are shown side by side, deliberately not reconciled to
+    one number: historical simulation (a straight percentile of the real
+    return series -- no distributional assumption, but only as good as the
+    sample) and parametric/Normal (mean + z * stdev -- smooth, but assumes
+    returns are Normal, which equity returns famously are not in the
+    tails). Expected Shortfall is computed historically only (the average
+    of the actual returns beyond the historical VaR cutoff) -- the
+    closed-form Normal ES needs the standard Normal density function,
+    which would be one more assumption stacked on an already-approximate
+    parametric number, for a tab whose whole point is being honest about
+    what is estimated vs. what is real data."""
+    ws = wb.create_sheet("Risk Analysis")
+    for c, w in zip("ABCDE", [2, 40, 18, 14, 14]):
+        ws.column_dimensions[c].width = w
+    S.style_title(ws, f"{m.company_name} -- Risk Analysis (VaR & Expected Shortfall)", 1, 4)
+    ws.cell(row=2, column=2,
+            value="1-day Value-at-Risk and Expected Shortfall for the listed equity itself, from its own daily "
+                  "closing-price history (Yahoo Finance, free, no API key) -- not a bespoke commodity/FX risk "
+                  "sheet, since that would need a different set of exposures for every company this pipeline "
+                  "runs against.").font = S.placeholder_note_font()
+
+    ps = m.price_series
+    if ps is None or len(ps.closes) < 30:
+        row = 4
+        S.style_section(ws, "DATA UNAVAILABLE", row, 2, 4)
+        row += 1
+        ws.cell(row=row, column=2,
+                value="Could not fetch a usable daily closing-price history for this stock from Yahoo Finance. "
+                      "The most common cause is a ticker mismatch: screener.in's own slug can still point at an "
+                      "NSE symbol a corporate action (a demerger, a renaming) has since retired, and Yahoo then "
+                      "has no data under that exact symbol. VaR and Expected Shortfall need a real historical "
+                      "return series and are never estimated from a guessed volatility number -- this tab is "
+                      "left as a documented gap instead.").font = openpyxl.styles.Font(size=10)
+        ws.merge_cells(start_row=row, start_column=2, end_row=row + 2, end_column=5)
+        return ws
+
+    row = 4
+    S.style_section(ws, "MARKET DATA (Yahoo Finance, free, no API key)", row, 2, 4)
+    row += 1
+    S.write_label(ws, row, 2, "Ticker")
+    S.write_input(ws, row, 3, ps.symbol)
+    row += 1
+    S.write_label(ws, row, 2, "As of (latest close)")
+    S.write_input(ws, row, 3, ps.as_of, "dd mmm yyyy")
+    row += 1
+    S.write_label(ws, row, 2, "Latest close (Rs) -- used as \"current price\" throughout this workbook", bold=True)
+    S.write_input(ws, row, 3, round(ps.latest_close, 2), S.PRICE_FMT, bold=True)
+    row += 1
+    S.write_label(ws, row, 2, "Trading days in sample")
+    S.write_input(ws, row, 3, len(ps.closes))
+    row += 2
+
+    S.style_section(ws, "DAILY RETURN HISTORY (hardcoded inputs -- Yahoo Finance daily closes)", row, 2, 4)
+    row += 1
+    S.write_label(ws, row, 2, "Date", bold=True)
+    S.write_label(ws, row, 3, "Close (Rs)", bold=True)
+    S.write_label(ws, row, 4, "Daily log return", bold=True)
+    row += 1
+    data_row0 = row
+    for i, (d, c) in enumerate(zip(ps.dates, ps.closes)):
+        S.write_input(ws, row, 2, d, "dd-mmm-yyyy")
+        S.write_input(ws, row, 3, round(c, 2), S.PRICE_FMT)
+        if i > 0:
+            S.write_formula(ws, row, 4, f"=LN(C{row}/C{row - 1})", "0.00%")
+        row += 1
+    data_rowN = row - 1
+    ret_range = f"D{data_row0 + 1}:D{data_rowN}"  # first row has no prior close -> no return
+    row += 1
+
+    S.style_section(ws, "VOLATILITY & RISK METRICS", row, 2, 4)
+    row += 1
+    S.write_label(ws, row, 2, "Mean daily log return")
+    S.write_formula(ws, row, 3, f"=AVERAGE({ret_range})", "0.000%")
+    mean_row = row
+    row += 1
+    S.write_label(ws, row, 2, "Daily volatility (stdev of daily log returns)")
+    S.write_formula(ws, row, 3, f"=STDEV.S({ret_range})", "0.000%")
+    vol_row = row
+    row += 1
+    S.write_label(ws, row, 2, "Annualized volatility (daily stdev x SQRT(252))", bold=True)
+    S.write_formula(ws, row, 3, f"=C{vol_row}*SQRT(252)", S.PERCENT_FMT, bold=True)
+    row += 2
+
+    S.write_label(ws, row, 2, "1-day Historical VaR, 95% confidence (% of position)")
+    p95_row = row
+    S.write_formula(ws, row, 3, f"=-PERCENTILE.INC({ret_range},0.05)", S.PERCENT_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical VaR, 95% -- Rs loss per Rs 1 crore invested")
+    S.write_formula(ws, row, 3, f"=C{p95_row}*10000000", S.ACCOUNTING_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical Expected Shortfall (CVaR), 95%")
+    es95_row = row
+    S.write_formula(ws, row, 3, f"=-AVERAGEIF({ret_range},\"<=\"&(-C{p95_row}))", S.PERCENT_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical Expected Shortfall, 95% -- Rs loss per Rs 1 crore invested")
+    S.write_formula(ws, row, 3, f"=C{es95_row}*10000000", S.ACCOUNTING_FMT)
+    row += 2
+
+    S.write_label(ws, row, 2, "1-day Historical VaR, 99% confidence (% of position)")
+    p99_row = row
+    S.write_formula(ws, row, 3, f"=-PERCENTILE.INC({ret_range},0.01)", S.PERCENT_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical VaR, 99% -- Rs loss per Rs 1 crore invested")
+    S.write_formula(ws, row, 3, f"=C{p99_row}*10000000", S.ACCOUNTING_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical Expected Shortfall (CVaR), 99%")
+    es99_row = row
+    S.write_formula(ws, row, 3, f"=-AVERAGEIF({ret_range},\"<=\"&(-C{p99_row}))", S.PERCENT_FMT)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Historical Expected Shortfall, 99% -- Rs loss per Rs 1 crore invested")
+    S.write_formula(ws, row, 3, f"=C{es99_row}*10000000", S.ACCOUNTING_FMT)
+    row += 2
+
+    S.write_label(ws, row, 2, "1-day Parametric (Normal) VaR, 95% confidence", bold=True)
+    pvar95_row = row
+    S.write_formula(ws, row, 3, f"=-(C{mean_row}+NORM.S.INV(0.05)*C{vol_row})", S.PERCENT_FMT, bold=True)
+    row += 1
+    S.write_label(ws, row, 2, "1-day Parametric (Normal) VaR, 99% confidence", bold=True)
+    pvar99_row = row
+    S.write_formula(ws, row, 3, f"=-(C{mean_row}+NORM.S.INV(0.01)*C{vol_row})", S.PERCENT_FMT, bold=True)
+    row += 2
+
+    var_chart_row0 = row
+    ws.cell(row=var_chart_row0, column=2, value="(helper data for the VaR comparison chart)").font = S.placeholder_note_font()
+    ws.cell(row=var_chart_row0 + 1, column=2, value="Method")
+    ws.cell(row=var_chart_row0 + 1, column=3, value="VaR 95%")
+    ws.cell(row=var_chart_row0 + 1, column=4, value="VaR 99%")
+    ws.cell(row=var_chart_row0 + 2, column=2, value="Historical")
+    ws.cell(row=var_chart_row0 + 2, column=3, value=f"=C{p95_row}")
+    ws.cell(row=var_chart_row0 + 2, column=4, value=f"=C{p99_row}")
+    ws.cell(row=var_chart_row0 + 3, column=2, value="Parametric (Normal)")
+    ws.cell(row=var_chart_row0 + 3, column=3, value=f"=C{pvar95_row}")
+    ws.cell(row=var_chart_row0 + 3, column=4, value=f"=C{pvar99_row}")
+    var_chart = BarChart()
+    var_chart.type = "col"
+    var_chart.title = "1-Day VaR -- Historical vs. Parametric (% of position)"
+    var_chart.y_axis.numFmt = "0.00%"
+    var_chart.style = 10
+    var_data = Reference(ws, min_col=3, max_col=4, min_row=var_chart_row0 + 1, max_row=var_chart_row0 + 3)
+    var_cats = Reference(ws, min_col=2, max_col=2, min_row=var_chart_row0 + 2, max_row=var_chart_row0 + 3)
+    var_chart.add_data(var_data, titles_from_data=True)
+    var_chart.set_categories(var_cats)
+    var_chart.series[0].graphicalProperties = GraphicalProperties(solidFill=NAVY)
+    var_chart.series[1].graphicalProperties = GraphicalProperties(solidFill="C00000")
+    var_chart.height, var_chart.width = 8, 14
+    ws.add_chart(var_chart, f"B{var_chart_row0 + 6}")
+    row = var_chart_row0 + 22
+
+    S.style_section(ws, "METHODOLOGY NOTE", row, 2, 4)
+    row += 1
+    notes = [
+        "Historical simulation: each VaR is a straight percentile of the actual daily log-return series above "
+        "(PERCENTILE.INC) -- no assumption about the shape of the return distribution, but only as reliable as "
+        "the sample window itself (roughly the last 2 years of trading, or fewer if the stock listed more "
+        "recently). Expected Shortfall is the average of the actual returns at or beyond that percentile -- the "
+        "average size of a loss given that the VaR threshold was already breached.",
+        "Parametric (Normal): VaR = -(mean + z * stdev), z from NORM.S.INV at the given confidence -- a smooth, "
+        "closed-form estimate, but it assumes daily returns are Normally distributed, which real equity returns "
+        "are not (fatter tails, occasional large moves) -- shown alongside the historical figures as a check, "
+        "not a replacement.",
+        "All figures are 1-day, not scaled to a longer holding period (a common but assumption-heavy extra step "
+        "-- the sqrt(time) scaling only holds under i.i.d. Normal returns, the same assumption the parametric "
+        "method above already flags as imperfect).",
+    ]
+    for n in notes:
+        ws.cell(row=row, column=2, value=n).font = S.placeholder_note_font()
+        ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=5)
+        row += 1
+    return ws
+
+
+# ----------------------------------------------------------------- Watermark
+
+def _apply_watermark(wb, m: ModelInputs):
+    """Best-effort provenance/anti-copying measures -- the user's own
+    request was explicitly conditional ("if it is possible"), so this
+    sticks to what openpyxl can do natively and robustly (no new
+    dependency like Pillow, nothing that risks breaking the build for a
+    nice-to-have): (1) workbook core properties naming the real author,
+    which travel with the file wherever it's copied and show up in
+    Office's own File > Info panel; (2) a printed footer with a copyright
+    line on every tab; (3) a faint, rotated "NIRANJAN DESAI" watermark
+    text in the corner of the Home tab itself, visible on screen, not just
+    on paper."""
+    wb.properties.creator = "Niranjan Desai"
+    wb.properties.lastModifiedBy = "Niranjan Desai"
+    wb.properties.title = f"{m.company_name} -- Financial Model & Equity Valuation"
+    wb.properties.subject = "Equity research financial model"
+    wb.properties.description = (
+        f"Prepared by Niranjan Desai. Automated, deterministic financial model for {m.company_name}. "
+        f"(c) Niranjan Desai -- unauthorized redistribution without attribution is not permitted."
+    )
+    for ws in wb.worksheets:
+        ws.oddFooter.center.text = "(c) Niranjan Desai -- Confidential, prepared via an automated pipeline"
+        ws.oddFooter.center.size = 8
+
+    home = wb["Home"]
+    wm_cell = home.cell(row=1, column=10, value="NIRANJAN DESAI")
+    wm_cell.font = openpyxl.styles.Font(size=28, bold=True, color="F2F2F2")
+    wm_cell.alignment = openpyxl.styles.Alignment(textRotation=135, horizontal="center", vertical="center")
 
 
 # --------------------------------------------------------------- Entry point
@@ -1507,6 +1824,9 @@ def build_financial_model(
     hist_years: list | None = None,
     financials_series: dict | None = None,
     quarterly: dict | None = None,
+    report_sources: list | None = None,
+    screener_url: str | None = None,
+    price_series=None,
 ) -> Path:
     """Builds the full linked model + DCF + comps + sensitivity + dashboard
     workbook and saves it to out_path. Every number in it is either a
@@ -1537,12 +1857,13 @@ def build_financial_model(
         peer_comps=peer_comps or [], margin_pressure_flagged=margin_pressure_flagged,
         hist_years=hist_years, financials_series=financials_series, quarterly=quarterly,
         hist_cols=hist_cols, proj_cols=proj_cols, all_cols=all_cols,
+        report_sources=report_sources or [], screener_url=screener_url, price_series=price_series,
     )
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
     sheet_order = ["Assumptions", "Income Statement", "Balance Sheet", "Cash Flow",
-                   "DCF", "Comps", "Sensitivity", "Monte Carlo", "Dashboard"]
+                   "DCF", "Comps", "Sensitivity", "Monte Carlo", "Graphical Representation", "Risk Analysis"]
     _build_home(wb, m, sheet_order)
     _build_assumptions(wb, m)
     _build_income_statement(wb, m)
@@ -1553,6 +1874,8 @@ def build_financial_model(
     _build_sensitivity(wb, m, dcf_refs)
     _build_monte_carlo(wb, m, dcf_refs)
     _build_dashboard(wb, m, dcf_refs, comps_refs)
+    _build_risk_analysis(wb, m)
+    _apply_watermark(wb, m)
 
     wb.active = 0
     out_path = Path(out_path)
