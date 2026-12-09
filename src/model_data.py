@@ -101,14 +101,19 @@ def _row_text(row) -> str:
     return _normalize(" ".join(str(v) for v in row.values if v is not None and str(v) != "nan"))
 
 
-def _numbers_in(text: str) -> list[float]:
+def _tokens_in(text: str) -> list[str]:
     text = MULTI_NOTE_RE.sub(" ", text)
-    out = []
-    for tok in NUMBER_RE.findall(text):
-        neg = tok.startswith("(") and tok.endswith(")")
-        val = float(tok.strip("()").replace(",", ""))
-        out.append(-val if neg else val)
-    return out
+    return NUMBER_RE.findall(text)
+
+
+def _token_value(tok: str) -> float:
+    neg = tok.startswith("(") and tok.endswith(")")
+    val = float(tok.strip("()").replace(",", ""))
+    return -val if neg else val
+
+
+def _numbers_in(text: str) -> list[float]:
+    return [_token_value(tok) for tok in _tokens_in(text)]
 
 
 @dataclass
@@ -185,62 +190,88 @@ BS_RULES = [
 ]
 
 
-def _as_current_prior_pair(nums: list[float]) -> tuple[float, float] | None:
+def _is_note_shaped(tok: str) -> bool:
+    """Whether `tok` (a raw NUMBER_RE match, before float conversion) has
+    the surface FORM of a footnote/cross-reference number rather than a
+    genuine financial figure -- a company-agnostic, format-based test,
+    not a guess tuned to any one filing's numbers.
+
+    Indian annual reports format a genuine value one of two ways: with
+    comma thousands-grouping once it reaches four digits ("1,29,021.35"),
+    or, for a smaller figure, with no comma but exactly two decimal
+    digits ("83,855.00"'s own fractional part, or a sub-1,000 whole-crore
+    value some filings still write as "x.00"). A footnote reference never
+    does either -- it has no comma (a note number is never in the
+    thousands) and at most one digit after an optional decimal point:
+    a bare integer ("26", "355") or a dotted sub-note that survived
+    MULTI_NOTE_RE as a single token ("2.1"). Those two surface
+    properties -- comma presence, decimal-digit count -- are true of
+    every Indian filing's own number formatting, not just the ones this
+    project has happened to test against.
+
+    This test is deliberately never applied to the row's own final two
+    numbers (see _as_current_prior_pair) -- a genuine sub-1,000,
+    no-decimal value (TCS's own convention: "finance costs 16 1,227
+    796", where 796 is a real prior-year figure) has this exact note-like
+    surface form too, so using it to judge the final pair itself would
+    reject real data. It is only safe, and only needed, as a check on
+    whatever sits BEFORE that pair."""
+    body = tok.strip("()")
+    if "," in body:
+        return False
+    if "." in body:
+        return len(body.split(".", 1)[1]) == 1
+    return True
+
+
+def _as_current_prior_pair(tokens: list[str]) -> tuple[float, float] | None:
     """A matched row's "Note" column(s) sit between the label and the real
     current/prior values, and can carry more than one bare reference
-    number -- not just a single note digit, but also a dotted sub-note
-    ("2.1, 2.3"), a lettered sub-note ("22A, 22B"), or, found via Tata
-    Steel's own filing, TWO bare, space-separated reference numbers with
-    no punctuation between them at all ("revenue from operations 26 355
-    1,29,021.35 84,132.92" -- "26" and "355" both precede the real
-    values). NUMBER_RE can't tell any of these apart from a genuine
-    value by shape alone, and MULTI_NOTE_RE above only strips the
-    punctuated shapes, not this bare-pair one.
+    number -- a single digit, a dotted or lettered sub-note (stripped
+    earlier by MULTI_NOTE_RE), or, found via Tata Steel's own filing, two
+    bare numbers with no punctuation between them at all ("revenue from
+    operations 26 355 1,29,021.35 84,132.92"). Whatever precedes the
+    real pair, in every case found by testing this project against real
+    filings (Infosys, ITC, Tata Steel, Tata Motors), the real (current,
+    prior) values are the LAST two numbers in the row.
 
-    Every one of these note-contamination cases found by testing this
-    project against real filings (Infosys, ITC, Tata Steel) shares one
-    property regardless of how many extra numbers precede them or what
-    they look like: the real (current, prior) pair is always the LAST
-    two numbers in the row -- every note/reference number, however many,
-    sits before them, never after. Taking the last two unconditionally
-    is therefore both simpler and more robust than guessing from the
-    total count's parity (an earlier version of this function summed the
-    first/second half of an even-but-larger count instead, reasoning
-    about a hypothetical row that merges two sub-items' current-year and
-    prior-year values side by side -- every real instance of a 4-plus
-    count actually found by testing turned out to be this note-
-    contamination problem instead, which that summing silently
-    corrupted, e.g. returning (381, 213154.27) for Tata Steel's revenue
-    row above -- both numbers wrong, 381 being 26+355 (two note/
-    reference numbers, not a value) and 213154.27 being the real
-    current and prior values added together -- instead of the real
-    (129021.35, 84132.92).
+    Rather than assume that and take the last two unconditionally (which
+    is exactly how this function used to work, and which breaks the
+    moment a row doesn't fit the assumption -- found via Tata Motors'
+    own filing, where Table Transformer merged three adjacent sub-items
+    into one detected row, "total revenue from operations 82,611 278 (0)
+    82,889 968 (2) 83,855": the last two numbers there are "(2)", a
+    rounding-adjustment marker misread as -2 same as any parenthesized
+    figure, and 83,855 -- the real current-year total, 82,889, sits
+    third from the end and never makes it into the pair at all), this
+    now VERIFIES the assumption before trusting it: every number before
+    the final two must itself look like a note reference by its own
+    surface form (see _is_note_shaped) -- if even one of them looks like
+    a genuine value instead (has a comma, or two decimal digits), the row
+    doesn't cleanly reduce to "notes, then the real pair", and no
+    position-based rule can safely say which numbers are real. That is a
+    structural check on the row's own formatting, not a pattern matched
+    to one company's numbers -- it generalizes to any filing with this
+    shape, not just the one that first revealed it, and it would have
+    caught the Tata Motors row above (82,611 and 82,889 both carry a
+    comma) without needing to know anything about Tata Motors at all.
 
-    One more shape, found via Tata Motors' own filing, that the "last two"
-    rule above gets wrong even when it has plenty of numbers to work with:
-    "total revenue from operations 82,611 278 (0) 82,889 968 (2) 83,855"
-    -- a three-row merge (Table Transformer's row-detection joined three
-    adjacent sub-items, e.g. "Sale of products"/"Other operating revenue"/
-    a rounding adjustment, into one detected row), where the LAST two
-    numbers are "(2)" -- a note/rounding-adjustment marker misread as -2,
-    exactly like any other parenthesized figure -- and 83,855, the real
-    prior-year total. Current year's real total (82,889, sitting third
-    from the end) never makes it into the pair at all; "current" comes
-    out -2 instead. That's wrong by every measure, and far worse than
-    reporting the metric as missing: it silently poisons every projected
-    year downstream (each one multiplies the last, so a model mode built
-    on this never recovers), and would still have slipped through if the
-    check below only looked at a 2-number row, since this one has 7. A
-    genuine one-year collapse to a number under 100 while the matching
-    figure is tens of thousands essentially never happens for a real line
-    item, so whenever the pair this function is about to return has one
-    side note-reference-sized (under 100) and the other more than 50x
-    larger, treat it as this same extraction artifact -- regardless of
-    how many numbers preceded it -- and report the whole pair as missing
-    rather than fabricate "current" (or "prior") from a stray digit."""
-    if len(nums) < 2:
+    One more check, kept from before and still needed even once the row
+    passes the one above: a dropped-current-year-column case, where
+    extraction leaves only a note reference and the real prior-year
+    value ("revenue from operations (2) 83,855.00" -> exactly two
+    numbers, both "pass" the check above trivially since there's nothing
+    before them to verify). A genuine one-year collapse to a number
+    under 100 while the matching figure is tens of thousands essentially
+    never happens for a real line item, so when the final pair itself has
+    one side note-reference-sized and the other 50x+ larger, that is
+    still reported as missing rather than fabricated."""
+    if len(tokens) < 2:
         return None
-    cur, prior = nums[-2], nums[-1]
+    leading, (cur_tok, prior_tok) = tokens[:-2], tokens[-2:]
+    if not all(_is_note_shaped(t) for t in leading):
+        return None
+    cur, prior = _token_value(cur_tok), _token_value(prior_tok)
     small, large = sorted((abs(cur), abs(prior)))
     if small < 100 and large > 0 and small * 50 < large:
         return None
@@ -258,7 +289,7 @@ def _apply_rules(df, rules: list[MetricRule]) -> dict[str, tuple[float, float] |
             hit = any(re.search(p, text) for p in rule.patterns)
             if not hit:
                 continue
-            pair = _as_current_prior_pair(_numbers_in(text))
+            pair = _as_current_prior_pair(_tokens_in(text))
             if pair is not None:
                 matched_pairs.append(pair)
                 if not rule.sum_matches:

@@ -210,9 +210,11 @@ CONTENT_SIGNATURE_MIN_HITS = 2
 # "revenue from operations" or "total assets" (so it clears
 # CONTENT_SIGNATURE_MIN_HITS same as the real statement does), but laid out
 # as Standalone-vs-Consolidated side by side with a "YoY growth (%)"
-# column. _as_current_prior_pair's generic even-count halving then sums a
-# growth-percentage figure straight into what should be a rupee value
-# (seen via Infosys's own Board's Report, p.34/35 of its 2026 filing,
+# column. model_data.py's extraction has no way to tell a growth-percentage
+# column from a genuine rupee value by position alone, so a table shaped
+# like this can get a real-looking but wrong figure past it regardless of
+# how that extraction logic is written (seen via Infosys's own Board's
+# Report, p.34/35 of its 2026 filing,
 # which otherwise outranked the real Statement of Profit and Loss / real
 # Balance Sheet by raw grand-total scale and became the primary source --
 # every revenue/interest number it produced was wrong by hundreds of
