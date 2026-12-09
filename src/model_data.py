@@ -214,10 +214,37 @@ def _as_current_prior_pair(nums: list[float]) -> tuple[float, float] | None:
     row above -- both numbers wrong, 381 being 26+355 (two note/
     reference numbers, not a value) and 213154.27 being the real
     current and prior values added together -- instead of the real
-    (129021.35, 84132.92)."""
-    if len(nums) >= 2:
-        return nums[-2], nums[-1]
-    return None
+    (129021.35, 84132.92).
+
+    One more shape, found via Tata Motors' own filing, that the "last two"
+    rule above gets wrong even when it has plenty of numbers to work with:
+    "total revenue from operations 82,611 278 (0) 82,889 968 (2) 83,855"
+    -- a three-row merge (Table Transformer's row-detection joined three
+    adjacent sub-items, e.g. "Sale of products"/"Other operating revenue"/
+    a rounding adjustment, into one detected row), where the LAST two
+    numbers are "(2)" -- a note/rounding-adjustment marker misread as -2,
+    exactly like any other parenthesized figure -- and 83,855, the real
+    prior-year total. Current year's real total (82,889, sitting third
+    from the end) never makes it into the pair at all; "current" comes
+    out -2 instead. That's wrong by every measure, and far worse than
+    reporting the metric as missing: it silently poisons every projected
+    year downstream (each one multiplies the last, so a model mode built
+    on this never recovers), and would still have slipped through if the
+    check below only looked at a 2-number row, since this one has 7. A
+    genuine one-year collapse to a number under 100 while the matching
+    figure is tens of thousands essentially never happens for a real line
+    item, so whenever the pair this function is about to return has one
+    side note-reference-sized (under 100) and the other more than 50x
+    larger, treat it as this same extraction artifact -- regardless of
+    how many numbers preceded it -- and report the whole pair as missing
+    rather than fabricate "current" (or "prior") from a stray digit."""
+    if len(nums) < 2:
+        return None
+    cur, prior = nums[-2], nums[-1]
+    small, large = sorted((abs(cur), abs(prior)))
+    if small < 100 and large > 0 and small * 50 < large:
+        return None
+    return cur, prior
 
 
 def _apply_rules(df, rules: list[MetricRule]) -> dict[str, tuple[float, float] | None]:

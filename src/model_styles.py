@@ -37,6 +37,8 @@ TITLE_FILL = PatternFill(start_color="8E1C2F", end_color="8E1C2F", fill_type="so
 SECTION_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
 STATEMENT_HEADER_FILL = PatternFill(start_color="F3DCE0", end_color="F3DCE0", fill_type="solid")  # Anup's pink header fill
 PREPARED_BY_COLOR = "808080"
+AUTHOR_HIGHLIGHT_FILL = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")  # author byline highlight, every tab
+AUTHOR_HIGHLIGHT_TEXT_COLOR = "006100"
 HISTORICAL_FILL = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
 PROJECTED_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
 PLACEHOLDER_FILL = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")  # pale amber
@@ -96,7 +98,8 @@ def style_title(ws, text: str, row: int, span: int, author: str = "Niranjan Desa
     # past the merged title band (not its own row), so it never collides
     # with the row-2 explanatory notes several tabs already write.
     byline = ws.cell(row=row, column=span + 2, value=f"Prepared by {author}")
-    byline.font = Font(italic=True, size=8.5, color=PREPARED_BY_COLOR)
+    byline.font = Font(italic=False, bold=True, size=9, color=AUTHOR_HIGHLIGHT_TEXT_COLOR)
+    byline.fill = AUTHOR_HIGHLIGHT_FILL
     byline.alignment = Alignment(horizontal="right", vertical="center")
 
 
