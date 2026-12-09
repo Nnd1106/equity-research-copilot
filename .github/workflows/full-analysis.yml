@@ -49,6 +49,15 @@ on:
         description: "Peer mode: number of sector peers to compare against"
         required: false
         default: "2"
+      request_id:
+        description: "Opaque id a caller (e.g. the website's trigger API) uses to find this run via the Actions API. Not used by the analysis itself."
+        required: false
+        default: ""
+
+# Lets a caller that dispatched this run find it again: the run's display
+# title embeds request_id, readable via the REST API without needing to
+# guess which run among many just started is "ours".
+run-name: "${{ inputs.mode }} ${{ inputs.company }}${{ inputs.ticker }} [${{ inputs.request_id }}]"
 
 permissions:
   contents: read
